@@ -39,6 +39,13 @@ window.__ModuleLoader__.load({
       return value === null || value === undefined ? '—' : `${(value * 100).toFixed(1)}%`
     }
 
+    /** A share that is real but under a tenth of a percent reads as "<0.1%". */
+    function share(value) {
+      const number = Math.max(0, Number(value) || 0)
+      if (number > 0 && number < 0.001) return '<0.1%'
+      return percent(number)
+    }
+
     async function rpcCall(rpc, endpoint, payload) {
       const result = await rpc.call(CHANNEL, endpoint, payload)
       if (!result.ok) throw new Error(result.error?.message ?? String(result.error))
@@ -126,12 +133,18 @@ window.__ModuleLoader__.load({
         padding: '10px',
       },
       rowFlex: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px' },
-      big: { fontSize: '20px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
       muted: { opacity: 0.62 },
-      bar: { display: 'flex', height: '8px', borderRadius: '4px', overflow: 'hidden', marginTop: '6px' },
+      // The summary hero: one big number over a centred ring.
+      hero: { fontSize: '26px', fontWeight: 600, fontVariantNumeric: 'tabular-nums', lineHeight: 1.2 },
       segHit: { background: '#4c8bf5' },
       segMiss: { background: '#e0a33e' },
       segOut: { background: '#63b06a' },
+      // The magnitude track: the full width stands for the largest row of the
+      // card. The fill carries both meanings at once — its length is this row's
+      // total, its colours are the token makeup — so a row needs one bar, not two.
+      track: { height: '6px', borderRadius: '3px', overflow: 'hidden', background: 'rgba(128,128,128,.18)', marginTop: '1px' },
+      fill: { height: '100%', borderRadius: '3px', overflow: 'hidden' },
+      ring: { flexShrink: 0, display: 'block' },
       switcher: { display: 'flex', gap: '6px', alignItems: 'center', flexShrink: 0 },
       chip: (active) => ({
         cursor: 'pointer',
@@ -166,34 +179,151 @@ window.__ModuleLoader__.load({
       },
     }
 
-    function StructureBar({ metrics }) {
+    /**
+     * One bar per row, two readings at once: the track is the largest row of
+     * the card, the fill's length is this row's total, and the fill's colours
+     * are its hit / miss / output makeup. The separate 96px structure strip is
+     * gone — it answered "what is this made of" in a bar that could not answer
+     * "how big is this".
+     */
+    function MagnitudeBar({ metrics, max }) {
+      const total = Number(metrics?.total) || 0
+      const ratio = max > 0 ? Math.min(1, Math.max(0, total / max)) : 0
       const shares = metrics?.shares ?? { hit: 0, miss: 0, output: 0 }
+      const legs = [
+        ['hit', css.segHit],
+        ['miss', css.segMiss],
+        ['output', css.segOut],
+      ]
       return h(
         'div',
-        { style: css.bar },
-        h('div', { style: { ...css.segHit, width: `${shares.hit * 100}%` } }),
-        h('div', { style: { ...css.segMiss, width: `${shares.miss * 100}%` } }),
-        h('div', { style: { ...css.segOut, width: `${shares.output * 100}%` } }),
+        { style: css.track },
+        h(
+          'div',
+          {
+            style: {
+              ...css.fill,
+              width: `${ratio * 100}%`,
+              // 19.55K next to 13.1M is 0.15% of the track; still show a sliver
+              // so the row is not mistaken for "no usage".
+              minWidth: ratio > 0 ? '3px' : 0,
+              display: 'flex',
+            },
+          },
+          ...legs.map(([key, style]) => {
+            const part = Math.max(0, Number(shares[key]) || 0)
+            return h('div', {
+              key,
+              style: {
+                ...style,
+                width: `${part * 100}%`,
+                flexShrink: 0,
+                minWidth: part > 0 && part * 100 < 2 ? '2px' : 0,
+              },
+            })
+          }),
+        ),
       )
     }
 
-    function Item({ label, sub, totals, metrics }) {
+    /**
+     * The pooled makeup as a segmented donut. The centre holds the cache hit
+     * rate with its own label, so the ring is the card's hero rather than a
+     * decoration in the corner.
+     */
+    function StructureRing({ metrics, label, size = 168 }) {
+      const shares = metrics?.shares ?? { hit: 0, miss: 0, output: 0 }
+      const legs = [
+        ['hit', css.segHit],
+        ['miss', css.segMiss],
+        ['output', css.segOut],
+      ]
+      // `null` means "the host could not compute it"; that must stay "—", not
+      // turn into a confident 0%.
+      const hitRate = metrics?.hitRate
+      const known = hitRate !== null && hitRate !== undefined && Number.isFinite(Number(hitRate))
+      const rate = known ? Math.min(1, Math.max(0, Number(hitRate))) : 0
+      const stroke = Math.round(size * 0.095)
+      const center = size / 2
+      const radius = (size - stroke) / 2
+      const circumference = 2 * Math.PI * radius
+
+      let started = 0
+      const arcs = []
+      for (const [key, style] of legs) {
+        const share = Math.max(0, Number(shares[key]) || 0)
+        if (share <= 0) continue
+        const length = share * circumference
+        arcs.push(
+          h('circle', {
+            key,
+            cx: center,
+            cy: center,
+            r: radius,
+            fill: 'none',
+            stroke: style.background,
+            strokeWidth: stroke,
+            // One dash long, then a gap long enough that the pattern never
+            // repeats inside the circle; the offset rotates the dash into this
+            // leg's place. Butt caps keep the joints clean.
+            strokeDasharray: `${length.toFixed(2)} ${circumference.toFixed(2)}`,
+            strokeDashoffset: (-started).toFixed(2),
+            transform: `rotate(-90 ${center} ${center})`,
+          }),
+        )
+        started += length
+      }
+
       return h(
-        'div',
-        { style: css.item },
+        'svg',
+        {
+          viewBox: `0 0 ${size} ${size}`,
+          width: size,
+          height: size,
+          style: css.ring,
+          'aria-hidden': 'true',
+          focusable: 'false',
+        },
+        h('circle', {
+          key: 'track',
+          cx: center,
+          cy: center,
+          r: radius,
+          fill: 'none',
+          stroke: 'rgba(128,128,128,.22)',
+          strokeWidth: stroke,
+        }),
+        ...arcs,
         h(
-          'div',
-          { style: css.name },
-          h('span', { style: css.truncate, title: label }, label),
-          h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, tokens(metrics.total)),
+          'text',
+          {
+            key: 'rate',
+            x: '50%',
+            y: center - Math.round(size * 0.06),
+            textAnchor: 'middle',
+            dominantBaseline: 'central',
+            fontSize: `${Math.round(size * 0.13)}px`,
+            fontWeight: 600,
+            fill: 'currentColor',
+          },
+          known ? percent(rate) : '—',
         ),
-        h(StructureBar, { metrics }),
-        h(
-          'div',
-          { style: { ...css.rowFlex, ...css.muted, fontSize: '10.5px' } },
-          h('span', null, sub),
-          h('span', null, `命中 ${percent(metrics.hitRate)}`),
-        ),
+        label
+          ? h(
+              'text',
+              {
+                key: 'label',
+                x: '50%',
+                y: center + Math.round(size * 0.078),
+                textAnchor: 'middle',
+                dominantBaseline: 'central',
+                fontSize: `${Math.round(size * 0.06)}px`,
+                fill: 'currentColor',
+                opacity: 0.62,
+              },
+              label,
+            )
+          : null,
       )
     }
 
@@ -242,55 +372,88 @@ window.__ModuleLoader__.load({
       return `${leg(hit)} : ${leg(miss)} : 1`
     }
 
+    /**
+     * One legend entry. The swatch and the number are the parts people scan —
+     * the label stays muted and the value keeps its own weight, so the three
+     * figures under the ring can be read without leaning in.
+     */
     function Legend({ color, label, value }) {
       return h(
         'span',
-        { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
-        h('span', { style: { width: '7px', height: '7px', borderRadius: '2px', background: color } }),
-        h('span', null, `${label} ${value}`),
+        { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' } },
+        h('span', {
+          style: { width: '10px', height: '10px', borderRadius: '3px', background: color, flexShrink: 0 },
+        }),
+        h('span', { style: { fontSize: '12.5px', opacity: 0.85 } }, label),
+        h('span', { style: { fontSize: '13.5px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, value),
       )
     }
 
-    /** One table per dimension: name, tokens, share of the window, hit rate. */
+    /** One table per dimension: name, tokens, magnitude, structure, hit rate. */
     function Breakdown({ label, rows, grand, t }) {
       const top = rows.slice(0, MAX_ROWS)
+      // Biggest first. The host does not promise an order, and a length-only
+      // comparison needs the list sorted to read as "this one is larger".
+      const ordered = [...top].sort((a, b) => (b.metrics?.total ?? 0) - (a.metrics?.total ?? 0))
+      const max = ordered.reduce((peak, item) => Math.max(peak, item.metrics?.total ?? 0), 0)
       return h(
         'div',
         { style: css.card },
         h(
           'div',
-          { style: { ...css.rowFlex, fontWeight: 600, marginBottom: '6px' } },
+          { style: { ...css.rowFlex, fontWeight: 600, marginBottom: '8px', fontSize: '13.5px' } },
           h('span', null, label),
-          h('span', { style: { ...css.muted, fontWeight: 400 } }, `${rows.length} ${t('rows')}`),
+          h('span', { style: { ...css.muted, fontWeight: 400, fontSize: '12.5px' } }, `${rows.length} ${t('rows')}`),
         ),
-        top.length === 0
+        ordered.length === 0
           ? h('div', { style: css.muted }, t('empty'))
           : h(
               'div',
               { style: css.list },
-              ...top.map((item) =>
-                h(
+              ...ordered.map((item) => {
+                const total = item.metrics?.total ?? 0
+                return h(
                   'div',
                   { key: item.key, style: css.item },
                   h(
                     'div',
                     { style: css.name },
-                    h('span', { style: css.truncate, title: item.key }, item.key),
+                    // Same recipe as the legend: label 12.5px at 85%, figure
+                    // 13.5px semibold tabular in full contrast.
+                    h('span', { style: { ...css.truncate, fontSize: '12.5px', opacity: 0.85 }, title: item.key }, item.key),
                     h(
                       'span',
-                      { style: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' } },
-                      `${tokens(item.metrics.total)}  ${percent(grand ? item.metrics.total / grand : 0)}`,
+                      { style: { display: 'inline-flex', alignItems: 'baseline', gap: '6px', whiteSpace: 'nowrap' } },
+                      h(
+                        'span',
+                        { style: { fontSize: '13.5px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' } },
+                        tokens(total),
+                      ),
+                      h(
+                        'span',
+                        { style: { fontSize: '12.5px', opacity: 0.85, fontVariantNumeric: 'tabular-nums' } },
+                        share(grand ? total / grand : 0),
+                      ),
                     ),
                   ),
-                  h(StructureBar, { metrics: item.metrics }),
+                  h(MagnitudeBar, { metrics: item.metrics, max }),
                   h(
                     'div',
-                    { style: { ...css.rowFlex, ...css.muted, fontSize: '10.5px' } },
-                    h('span', null, `${item.count} ${t('calls')}`),
-                    h('span', null, `${t('hitRate')} ${percent(item.metrics.hitRate)}`),
+                    { style: { ...css.rowFlex, fontSize: '12.5px', alignItems: 'baseline', gap: '8px' } },
+                    h('span', { style: { whiteSpace: 'nowrap', opacity: 0.85 } }, `${item.count} ${t('calls')}`),
+                    h(
+                      'span',
+                      { style: { whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'baseline', gap: '5px' } },
+                      h('span', { style: { opacity: 0.85 } }, t('hitRate')),
+                      h(
+                        'span',
+                        { style: { fontSize: '13px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' } },
+                        percent(item.metrics?.hitRate),
+                      ),
+                    ),
                   ),
-                ),
-              ),
+                )
+              }),
             ),
       )
     }
@@ -464,37 +627,39 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: css.card },
+          // Hero block: the total over a centred ring. The ring's arcs are the
+          // token makeup, its centre is the cache hit rate with its own label.
           h(
             'div',
-            { style: css.rowFlex },
-            h(
-              'div',
-              null,
-              h('div', { style: css.big }, tokens(metrics.total)),
-              h('div', { style: { ...css.muted, fontSize: '11px' } }, t('tokensTotal')),
-            ),
-            h(
-              'div',
-              { style: { textAlign: 'right' } },
-              h('div', { style: css.big }, percent(metrics.hitRate)),
-              h('div', { style: { ...css.muted, fontSize: '11px' } }, t('hitRate')),
-            ),
+            { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', marginTop: '4px' } },
+            h('div', { style: css.hero }, tokens(metrics.total)),
+            h('div', { style: { ...css.muted, fontSize: '11px' } }, t('tokensTotal')),
+            h('div', { style: { marginTop: '8px' } }, h(StructureRing, { metrics, label: t('hitRate') })),
           ),
-          h(StructureBar, { metrics }),
+          // Below the hero everything reads as a centred stack, so the card is
+          // symmetric instead of a centred ring over left-hugging text.
           h(
             'div',
-            { style: { ...css.rowFlex, ...css.muted, fontSize: '10.5px', marginTop: '6px' } },
+            {
+              style: {
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
+                gap: '8px 26px',
+                marginTop: '12px',
+              },
+            },
             h(Legend, { color: css.segHit.background, label: t('hit'), value: tokens(data.totals.cacheRead) }),
             h(Legend, { color: css.segMiss.background, label: t('miss'), value: tokens(miss) }),
             h(Legend, { color: css.segOut.background, label: t('output'), value: tokens(data.totals.output) }),
           ),
           // The two ratios sit in their own block at reading size: they are the
           // numbers checked most often, so they are not footnote-sized. Label
-          // and value stay glued together on the left instead of being pushed
-          // to opposite edges.
+          // and value stay glued together instead of being pushed to opposite
+          // edges.
           h(
             'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '8px' } },
+            { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px', marginTop: '6px' } },
             h(
               'div',
               { style: { ...css.ratioRow, fontSize: '13px' } },
@@ -514,7 +679,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             'div',
-            { style: { ...css.rowFlex, ...css.muted, fontSize: '10.5px', marginTop: '6px' } },
+            { style: { ...css.muted, fontSize: '10.5px', marginTop: '6px', textAlign: 'center' } },
             h('span', null, `${data.count} ${t('calls')} · ${windowLabel(data.days, t)}`),
           ),
         ),
@@ -570,7 +735,7 @@ window.__ModuleLoader__.load({
         window: '最近',
         days: ' 天',
         hitRate: '缓存命中率',
-        hit: '缓存读',
+        hit: '缓存命中',
         miss: '未命中',
         output: '输出',
         byModel: '按模型',
@@ -609,7 +774,7 @@ window.__ModuleLoader__.load({
         window: 'last',
         days: ' days',
         hitRate: 'cache hit',
-        hit: 'cache read',
+        hit: 'cache hit',
         miss: 'miss',
         output: 'output',
         byModel: 'Model',

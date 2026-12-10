@@ -1,4 +1,4 @@
-﻿import test from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
 
 /**
@@ -75,6 +75,34 @@ function createReact() {
       }
       walk(Component(props))
       return found[0]
+    },
+    /** Every element in the settled tree matching `predicate`. */
+    __all(Component, props, predicate) {
+      index = 0
+      effects = []
+      const found = []
+      const walk = (node) => {
+        if (node === null || node === undefined || typeof node !== 'object') return
+        if (Array.isArray(node)) return node.forEach(walk)
+        if (typeof node.type === 'function') return walk(node.type(node.props ?? {}))
+        if (predicate(node)) found.push(node)
+        walk(node.props?.children ?? [])
+      }
+      walk(Component(props))
+      return found
+    },
+    /** Every element under `root` matching `predicate`. */
+    __within(root, predicate) {
+      const found = []
+      const walk = (node) => {
+        if (node === null || node === undefined || typeof node !== 'object') return
+        if (Array.isArray(node)) return node.forEach(walk)
+        if (typeof node.type === 'function') return walk(node.type(node.props ?? {}))
+        if (predicate(node)) found.push(node)
+        walk(node.props?.children ?? [])
+      }
+      walk(root)
+      return found
     },
     __render: render,
   }
@@ -354,6 +382,201 @@ test('the settings row glyph is claimed through the settings.section.icon slot',
 
   const active = entry.component({ size: 16, active: true })
   assert.ok(active.props.strokeWidth > idle.props.strokeWidth, 'the active row should read as selected')
+})
+
+// ------------------------------------------------------------ bar layout
+// One bar per row, two readings at once: the track stands for the largest row
+// of the card (so the fill's length is this row's total) and the fill's colours
+// are its hit / miss / output makeup. The old rows stretched a 100%-wide
+// stacked bar — 11.5M and 5.1M looked identical — and the second, fixed-width
+// structure strip was an extra bar nobody could compare against.
+
+const TINY = {
+  provider: 'Qianwen',
+  model: 'deepseek-v4.1-flash-1017',
+  count: 1,
+  metrics: { total: 1_000, hitRate: 0, shares: { hit: 0, miss: 0.9, output: 0.1 } },
+}
+const SMALL = {
+  provider: 'p',
+  model: 'small',
+  count: 1,
+  metrics: { total: 84_125_000, hitRate: 0.5, shares: { hit: 0.5, miss: 0.4, output: 0.1 } },
+}
+const BIG = {
+  provider: 'p',
+  model: 'big',
+  count: 2,
+  metrics: { total: 336_500_000, hitRate: 0.995, shares: { hit: 0.9952, miss: 0.0044, output: 0.0004 } },
+}
+
+async function layout(payload) {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+  const rpc = { call: async () => ({ ok: true, value: { ...report, byModel: payload, byProvider: [] } }) }
+  const props = { rpc, t: (key) => key }
+  const text = await React.__settle(Section, props)
+  return { React, Section, props, text }
+}
+
+test('model rows are ordered by size and the bar length is the row total', async () => {
+  const { React, Section, props, text } = await layout([TINY, SMALL, BIG])
+  assert.ok(text.indexOf('p/big') < text.indexOf('p/small'), 'the largest model should be listed first')
+  assert.ok(text.indexOf('p/small') < text.indexOf('Qianwen/deepseek-v4.1-flash-1017'), 'the smallest should sink')
+  assert.match(text, /<0\.1%/, 'a 0.0015% share must not read as 0.0%')
+
+  const fill = (width) =>
+    React.__find(
+      Section,
+      props,
+      (element) => element.props?.style?.width === width && element.props?.style?.display === 'flex',
+    )
+  const biggest = fill('100%')
+  assert.ok(biggest, 'the largest row should fill the magnitude track')
+  assert.ok(fill('25%'), 'a row at a quarter of the largest size should fill a quarter of the track')
+
+  assert.equal(biggest.props.children.length, 3, 'the bar carries hit / miss / output itself')
+  assert.deepEqual(
+    biggest.props.children.map((child) => child.props.style.background),
+    ['#4c8bf5', '#e0a33e', '#63b06a'],
+    'the makeup keeps the three legend colours, in legend order',
+  )
+})
+
+test('the makeup rides inside the length bar and a tiny row still keeps a sliver', async () => {
+  const { React, Section, props } = await layout([BIG, SMALL, TINY])
+
+  const strip = React.__find(Section, props, (element) => element.props?.style?.width === '96px')
+  assert.equal(strip, undefined, 'the second bar per row was removed')
+
+  const fills = React.__all(Section, props, (element) => element.props?.style?.minWidth === '3px')
+  assert.equal(fills.length, 3, 'every non-zero row keeps a visible minimum length')
+  assert.ok(
+    fills.some((element) => element.props.style.width === `${(1000 / 336_500_000) * 100}%`),
+    'the 1K row next to a 336.5M row is still drawn',
+  )
+
+  const leg = React.__find(Section, props, (element) => element.props?.style?.minWidth === '2px')
+  assert.ok(leg, 'a real 0.04% leg should be drawn as 2px instead of vanishing')
+})
+
+test('the summary ring carries the makeup and the hit rate at once', async () => {
+  const { React, Section, props } = await layout([BIG, SMALL])
+
+  const ring = React.__find(Section, props, (element) => element.type === 'svg' && element.props?.width === 168)
+  assert.ok(ring, 'the ring is the summary hero')
+
+  const arcs = ring.props.children.filter((child) => child?.props?.strokeDasharray)
+  assert.equal(arcs.length, 3, 'hit / miss / output each get an arc')
+  assert.deepEqual(
+    arcs.map((arc) => arc.props.stroke),
+    ['#4c8bf5', '#e0a33e', '#63b06a'],
+    'the arcs keep the legend colours, in legend order',
+  )
+  for (const arc of arcs) {
+    assert.match(arc.props.strokeDasharray, /^\d+(\.\d+)? \d+(\.\d+)?$/, 'each arc is one dash on the circumference')
+  }
+
+  const texts = ring.props.children.filter((child) => child?.type === 'text')
+  assert.equal(texts.length, 2, 'the centre holds the rate and its own label')
+  assert.equal(texts[0].props.children[0], '95.0%', 'the centre is the cache hit rate')
+  assert.equal(texts[1].props.children[0], 'hitRate', 'the label sits under the rate inside the ring')
+
+  const bar = React.__find(Section, props, (element) => element.props?.style?.height === '8px')
+  assert.equal(bar, undefined, 'the old full-width bar is gone, not duplicated')
+})
+
+test('the legend swatches and figures are sized for scanning', async () => {
+  const { React, Section, props } = await layout([BIG, SMALL])
+
+  const row = React.__find(
+    Section,
+    props,
+    (element) => element.props?.style?.flexWrap === 'wrap' && element.props?.style?.justifyContent === 'center',
+  )
+  assert.ok(row, 'the legend row sits under the ring')
+  const entries = row.props.children
+  assert.equal(entries.length, 3, 'hit / miss / output')
+
+  for (const entry of entries) {
+    const node = typeof entry.type === 'function' ? entry.type(entry.props ?? {}) : entry
+    const [swatch, label, figure] = node.props.children
+    assert.equal(swatch.props.style.width, '10px', 'a 10px swatch per entry')
+    assert.equal(label.props.style.fontSize, '12.5px', 'the label keeps the smaller size')
+    assert.equal(figure.props.style.fontSize, '13.5px', 'the figure is the readable part')
+    assert.equal(figure.props.style.fontWeight, 600, 'figures are semibold')
+  }
+})
+
+test('table rows follow the same label / figure recipe as the legend', async () => {
+  const { React, Section, props } = await layout([BIG, SMALL])
+
+  // The card whose header reads "byModel": scopes the counts to the table, so
+  // the legend's own 13.5px figures do not leak into the assertion.
+  const card = React.__find(Section, props, (element) => {
+    const children = element.props?.children
+    return (
+      Array.isArray(children) &&
+      children.length === 2 &&
+      children[0]?.props?.children?.[0]?.props?.children?.[0] === 'byModel'
+    )
+  })
+  assert.ok(card, 'the model table should be findable')
+
+  const names = React.__within(
+    card,
+    (element) => element.props?.style?.fontSize === '12.5px' && element.props?.style?.opacity === 0.85 && element.props?.title,
+  )
+  assert.equal(names.length, 2, 'every row name is 12.5px at 85%')
+
+  const totals = React.__within(
+    card,
+    (element) =>
+      element.props?.style?.fontSize === '13.5px' &&
+      element.props?.style?.fontWeight === 600 &&
+      element.props?.style?.fontVariantNumeric === 'tabular-nums',
+  )
+  assert.equal(totals.length, 2, 'every row total is 13.5px semibold tabular')
+
+  const rates = React.__within(
+    card,
+    (element) =>
+      element.props?.style?.fontSize === '13px' &&
+      element.props?.style?.fontWeight === 600 &&
+      element.props?.style?.fontVariantNumeric === 'tabular-nums',
+  )
+  assert.equal(rates.length, 2, 'the hit rate figure is 13px semibold tabular')
+})
+
+test('an unknown hit rate stays a dash instead of a confident zero ring', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+  const payload = { ...report, metrics: { ...report.metrics, hitRate: null } }
+  const rpc = { call: async () => ({ ok: true, value: payload }) }
+  const props = { rpc, t: (key) => key }
+  await React.__settle(Section, props)
+
+  const ring = React.__find(Section, props, (element) => element.type === 'svg' && element.props?.width === 168)
+  assert.ok(ring, 'the ring is the summary instrument')
+  assert.equal(
+    ring.props.children.filter((child) => child?.props?.strokeDasharray).length,
+    3,
+    'a null hit rate must not stop the makeup arcs from drawing',
+  )
+  assert.equal(
+    ring.props.children.filter((child) => child?.type === 'text')[0].props.children[0],
+    '—',
+    'the centre label reads as unknown',
+  )
+})
+
+test('an empty dimension still renders as an empty state', async () => {
+  const { React, Section, props } = await layout([])
+  assert.match(await React.__settle(Section, props), /empty/)
 })
 
 // The renderer hands `apply` a plain service bag in some builds; calling

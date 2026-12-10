@@ -26,7 +26,7 @@ Numbers only, no money.
   outweigh a million-token one.
 - 🧱 **Usage structure**: hit : miss : output normalised so output is 1, plus the
   overall input : output ratio.
-- 🗂️ **By model / by provider**: one table each, with share bars, call counts and hit rate.
+- 🗂️ **By model / by provider**: one table each; every row carries a magnitude bar whose length is that row against the largest row and whose colours are its cache-hit / miss / output makeup, plus call counts and hit rate.
 - 🗓️ **Today / 7 days / 30 days**: windows are recomputed from the current date on
   **every request**, so midnight rolls the page over and old days slide out on their
   own. Leave it unused for 30 days and all three pages read zero.
