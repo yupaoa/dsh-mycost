@@ -5,6 +5,31 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply, name, Config } from '../index.js'
+import { dayKey } from '../wire.js'
+
+/**
+ * Fixture stamps are relative to "now", never absolute dates.
+ *
+ * These tests used to pin their fixtures to 2026-11-01 / 11-03. As soon as the
+ * clock moved past the plugin's 30-day retention window the report filtered
+ * every fixture out and 13 tests failed with `actual: 0` — the code was fine,
+ * the fixtures had expired. `daysAgo(n)` keeps them inside the window forever.
+ *
+ * 04:00 UTC is 12:00 in Asia/Shanghai, so a run near midnight cannot shift a
+ * fixture onto the wrong local day.
+ */
+const DAY = 86_400_000
+const daysAgo = (days) => {
+  const date = new Date(Date.now() - days * DAY)
+  date.setUTCHours(4, 0, 0, 0)
+  return date.getTime()
+}
+
+/** When the fixtures last used tokens; comfortably inside the 30-day window. */
+const USED_AT = daysAgo(2)
+/** A cold session's creation, plus the prompt that gives it its day. */
+const COLD_CREATED_AT = daysAgo(9)
+const COLD_PROMPT_AT = daysAgo(3)
 
 /** Minimal Cordis-shaped context: records listeners, effects, tools and RPC. */
 function fakeContext({ sessions = [], cold = [] } = {}) {
@@ -138,7 +163,7 @@ const usage = (input, read, out) => ({
 const request = (provider, model) => ({ type: 'request/context', data: { provider, model } })
 const message = (turn, step, counts) => ({
   type: 'assistant/message',
-  ts: Date.parse('2026-11-03T04:00:00Z'),
+  ts: USED_AT,
   data: { turn, step, usage: counts && usage(...counts) },
 })
 
@@ -166,7 +191,7 @@ test('an unknown RPC endpoint fails loudly', async () => {
  */
 const listed = (sessionId, over = {}) => ({
   id: sessionId,
-  updatedAt: Date.parse('2026-11-03T04:00:00Z'),
+  updatedAt: USED_AT,
   projections: {
     tokenUsage: {
       totals: { uncachedInputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0, outputTokens: 500 },
@@ -214,11 +239,11 @@ test('backfill skips sessions without usage or without a last-used model', async
 const coldHeader = (id, over = {}) => ({
   id,
   cwd: '/workspace',
-  createdAt: Date.parse('2026-10-20T02:00:00Z'),
+  createdAt: COLD_CREATED_AT,
   values: {
     tokenUsage: { totals: { uncachedInputTokens: 2000, cacheReadTokens: 18_000, cacheWriteTokens: 0, outputTokens: 900 } },
     modelSelection: { lastUsed: { provider: 'xiaomi', model: 'mimo-v2.6-flash' } },
-    sessionListMetadata: { blank: false, lastPromptAt: Date.parse('2026-11-01T10:00:00Z') },
+    sessionListMetadata: { blank: false, lastPromptAt: COLD_PROMPT_AT },
   },
   ...over,
 })
@@ -233,8 +258,10 @@ test('backfill imports sessions this process never opened, from the projection c
   assert.equal(report.backfilled, 2)
   assert.equal(report.totals.cacheRead, 36_000)
   assert.equal(report.byModel[0].model, 'mimo-v2.6-flash')
-  // The row must land on the day it was last prompted, not on today.
-  assert.equal(report.byDay[0].day, '2026-11-01')
+  // The row must land on the day it was last prompted, not on today. The day
+  // key is derived from the same stamp the fixture carries, so the assertion
+  // survives any calendar date.
+  assert.equal(report.byDay[0].day, dayKey(COLD_PROMPT_AT, 'Asia/Shanghai'))
 })
 
 test('a cold session without cached projections is skipped, not counted as zero', async () => {
