@@ -25,8 +25,8 @@ export const Config = z.object({
 export const CHANNEL = '/my-cost'
 
 /**
- * Projection keys this plugin reads. `snapshot(session, keys)` computes only the
- * named units, so the list is also the cost bound of every read.
+ * Projection keys this plugin reads. `getProjections(session, keys)` computes
+ * only the named units, so the list is also the cost bound of every read.
  */
 const PROJECTION_KEYS = ['tokenUsage', 'modelSelection', 'sessionListMetadata']
 
@@ -206,22 +206,20 @@ function mount(ctx, config, mark = () => {}) {
   /**
    * Client views at a Session's cursor — the supported read face.
    *
-   * `sessionProjections.stateOf(session, key)` is deprecated since 0.2.2-rc.1
-   * (one warning per key per boot) and returns host state; `snapshot` returns the
-   * same units as their wire views, which is what the two read sites below want.
-   * The views differ from host state only in wrapping — `tokenUsage`'s view *is*
-   * its totals slice, `modelSelection`'s keeps `lastUsed` — so both keep their
-   * `?.totals ?? x` / `?.lastUsed ?? x` tolerance for either face.
-   *
-   * `values` is empty when no selected unit is registered, so an absent
-   * projection is simply a missing key, never an error.
+   * `sessionProjections.getProjections(session, keys)` reads one consistent cut
+   * over the selected units and returns their wire views, which is what the read
+   * sites below want: `tokenUsage`'s view *is* its totals slice and
+   * `modelSelection`'s keeps `lastUsed`, so both keep their `?.totals ?? x` /
+   * `?.lastUsed ?? x` tolerance. A unit whose transition threw leaves its key
+   * out of `values` and sets the block's `error`; the read itself never throws,
+   * and an absent key is a skip, never a zero.
    */
   function snapshotValues(session) {
-    if (typeof projections?.snapshot !== 'function') return undefined
+    if (typeof projections?.getProjections !== 'function') return undefined
     try {
-      return projections.snapshot(session, PROJECTION_KEYS)?.values
+      return projections.getProjections(session, PROJECTION_KEYS)?.values
     } catch (error) {
-      warn(`my-cost: projection snapshot failed: ${error?.message ?? error}`)
+      warn(`my-cost: projection read failed: ${error?.message ?? error}`)
       return undefined
     }
   }
@@ -510,7 +508,7 @@ function mount(ctx, config, mark = () => {}) {
    * rewritten row simply reappears on the next pass.
    */
   async function runSync(reason) {
-    if (typeof sessions?.list !== 'function' || typeof projections?.snapshot !== 'function') {
+    if (typeof sessions?.list !== 'function' || typeof projections?.getProjections !== 'function') {
       return { unavailable: true, reason, written: 0 }
     }
     try {

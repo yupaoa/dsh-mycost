@@ -32,7 +32,7 @@ const COLD_CREATED_AT = daysAgo(9)
 const COLD_PROMPT_AT = daysAgo(3)
 
 /** Minimal Cordis-shaped context: records listeners, effects, tools and RPC. */
-function fakeContext({ sessions = [], cold = [] } = {}) {
+function fakeContext({ sessions = [], cold = [], projections: projectionsOf } = {}) {
   const listeners = new Map()
   const tools = []
   const effects = []
@@ -63,12 +63,13 @@ function fakeContext({ sessions = [], cold = [] } = {}) {
     get: (key) => {
       if (key === 'sessions') return { list: async () => sessions }
       if (key === 'sessionProjections') {
-        // The host's client-view face: `snapshot(session, keys)`. Its `wire.view`
-        // is the totals slice for `tokenUsage` (dsh-token-meter) and the
-        // `{lastUsed, next}` pair for `modelSelection` (dsh-agent); the fixtures
-        // below keep the host-state shape, so the stub applies that projection.
+        // The host's client-view read face: `getProjections(session, keys)`. Its
+        // `wire.view` is the totals slice for `tokenUsage` (dsh-token-meter) and
+        // the `{lastUsed, next}` pair for `modelSelection` (dsh-agent); the
+        // fixtures below keep the host-state shape, so the stub applies that
+        // projection. An override lets one case pin its own block.
         return {
-          snapshot: (session, keys) => {
+          getProjections: projectionsOf ?? ((session, keys) => {
             const state = session?.projections ?? {}
             const views = {
               tokenUsage: state.tokenUsage?.totals,
@@ -80,7 +81,7 @@ function fakeContext({ sessions = [], cold = [] } = {}) {
               if (views[name] !== undefined) values[name] = views[name]
             }
             return { asOfSeq: 0, values }
-          },
+          }),
         }
       }
       if (key === 'sessionQuery') return { listSessions: async () => cold.map((header) => ({ header })) }
@@ -210,6 +211,35 @@ test('backfill imports a cold session from its cached projections', async () => 
   assert.equal(report.backfilled, 1)
   assert.equal(report.byModel[0].model, 'ecnu-max')
   assert.equal(report.totals.cacheRead, 9000)
+})
+
+test('a projection block carrying an error still imports the healthy sessions', async () => {
+  // A unit whose transition threw reports `meta.error` and surfaces the thrown
+  // value as the block's `error`; the other keys stay readable. The thown-over
+  // session has no `tokenUsage`, so it must be skipped rather than written as a
+  // row of zeros, and the healthy session beside it must still land.
+  const harness = await boot({
+    sessions: [listed('s-ok'), listed('s-thrown')],
+    projections: (session) =>
+      session.id === 's-thrown'
+        ? {
+            asOfSeq: 0,
+            values: { modelSelection: { lastUsed: { provider: 'deepseek', model: 'ghost' } } },
+            meta: { tokenUsage: { seq: 0, error: true } },
+            error: new Error('tokenUsage transition threw'),
+          }
+        : {
+            asOfSeq: 0,
+            values: {
+              tokenUsage: session.projections.tokenUsage.totals,
+              modelSelection: session.projections.modelSelection,
+            },
+          },
+  })
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 1, 'only the readable session is imported')
+  assert.equal(report.byModel[0].model, 'ecnu-max')
 })
 
 test('backfill skips sessions without usage or without a last-used model', async () => {
