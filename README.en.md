@@ -15,7 +15,8 @@ Numbers only, no money.
 
 **English** · [中文](README.md)
 
-> **Requirements**: DSH `>= 0.2.1-rc.2`, Node `^22.19.0 || >=24.0.0`.
+> **Requirements**: DSH `>= 0.3.0-rc.1` (**0.3.x only**; a 0.2.x host refuses this plugin
+> through its manifest), Node `^22.19.0 || >=24.0.0`.
 
 ## What it does
 
@@ -192,8 +193,9 @@ Version history lives in [Releases](https://github.com/yupaoa/dsh-mycost/release
   `renderSlot('settings.section.icon', { size, active }, { only: row.id })`, so this plugin
   registers an entry with `id: 'my-cost'` and never touches the DOM. On a build without
   that slot the worst case is **the default gear** — functionality is unaffected.
-- **Cold sessions need a projection cache**: a session this process never opened and
-  that `sessionProjectionCache` has no record of is skipped rather than counted as zero.
+- **Cold sessions need a projection checkpoint**: a session this process never opened and
+  that `sessionProjections.getProjectionsFromCache` can serve no record for is skipped
+  rather than counted as zero.
 - **The page refreshes every 60 seconds**: a day rollover shows up at most a minute
   late; a failed background tick never replaces the numbers already on screen.
 

@@ -15,7 +15,7 @@ DeepSeek Harness 的 token 用量统计插件：把最近 30 天的用量按**�
 
 [English](README.en.md) · **中文**
 
-> **环境要求**：DSH `>= 0.2.1-rc.2`，Node `^22.19.0 || >=24.0.0`。
+> **环境要求**：DSH `>= 0.3.0-rc.1`（**仅支持 0.3.x**，0.2.x 会被 manifest 明确拒绝），Node `^22.19.0 || >=24.0.0`。
 
 ## 它能做什么
 
@@ -165,8 +165,8 @@ dsh plugin --profile desktop add github:yupaoa/dsh-mycost
 - **导航图标走插槽**：外壳渲染每行图标时调用 `renderSlot('settings.section.icon', { size, active }, { only: row.id })`，
   本插件注册同名条目（`id: 'my-cost'`）即可，不碰 DOM。若某个版本没提供该插槽，
   最坏结果是**显示默认齿轮**，功能不受影响。
-- **冷会话需要有投影缓存**：进程没打开过、且 `sessionProjectionCache` 里也没有记录的会话
-  会被跳过，而不是按 0 计。
+- **冷会话需要有投影检查点**：进程没打开过、且 `sessionProjections.getProjectionsFromCache`
+  也读不到可用记录的会话会被跳过，而不是按 0 计。
 - **页面刷新间隔 60 秒**：跨零点最迟一分钟后翻页；后台刷新失败不会顶掉已有数字。
 
 ## 开发
