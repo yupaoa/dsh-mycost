@@ -237,6 +237,22 @@ test('backfill imports a cold session from its cached projections', async () => 
   assert.equal(report.totals.cacheRead, 9000)
 })
 
+test('the report carries a dense day series for the trend view', async () => {
+  const harness = await boot({ sessions: [listed('s-cold')] })
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', { days: 7 })
+  assert.equal(report.series.length, 7, 'one column per day of the window, quiet days included')
+  assert.equal(report.series.at(-1).day, report.today, 'the last column is today')
+  const summed = report.series.reduce(
+    (acc, point) => {
+      for (const key of Object.keys(acc)) acc[key] += point.totals[key]
+      return acc
+    },
+    { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+  )
+  assert.deepEqual(summed, report.totals, 'the trend must reconcile with the pooled total')
+})
+
 test('a stalled tokenUsage unit is not imported from its accepted prefix', async () => {
   // rc.1 keeps the key in `values` when a unit's transition threw — it carries
   // the view of the prefix the unit accepted — and flags it in `meta[key].error`

@@ -10,6 +10,7 @@ import {
   metricsOf,
   pruneRows,
   cutoffDay,
+  dailySeries,
   formatTokens,
 } from '../wire.js'
 
@@ -152,4 +153,91 @@ test('formatTokens keeps report numbers readable', () => {
   assert.equal(formatTokens(999), '999')
   assert.equal(formatTokens(1234), '1.23K')
   assert.equal(formatTokens(671601149), '671.6M')
+})
+
+// --------------------------------------------------------------- dailySeries
+// The trend view needs one column per calendar day of the window. `rollup`'s
+// `byDay` only has the days that actually spent tokens, so a quiet Tuesday would
+// vanish and the chart would show the wrong bars at the wrong dates.
+
+const NOW = Date.parse('2026-12-13T12:00:00+08:00')
+
+test('dailySeries pads missing days with zeros and ends today', () => {
+  const rows = [row({ day: '2026-12-07', uncachedInput: 1000, cacheRead: 9000, output: 500 })]
+  const series = dailySeries(rows, 7, NOW, TZ)
+  assert.equal(series.length, 7)
+  assert.deepEqual(series.map((point) => point.day), [
+    '2026-12-07',
+    '2026-12-08',
+    '2026-12-09',
+    '2026-12-10',
+    '2026-12-11',
+    '2026-12-12',
+    '2026-12-13',
+  ])
+  assert.equal(series[0].count, 1)
+  assert.equal(series[0].metrics.total, 10_500)
+  assert.equal(series[2].count, 0, 'a quiet day keeps its column')
+  assert.equal(series[2].metrics.total, 0)
+  assert.deepEqual(series[2].totals, { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 })
+})
+
+test('dailySeries totals reconcile with sumBuckets over the same rows', () => {
+  const rows = [row({ day: '2026-12-12' }), row({ day: '2026-12-13', uncachedInput: 7 })]
+  const summed = dailySeries(rows, 2, NOW, TZ).reduce(
+    (acc, point) => {
+      for (const key of Object.keys(acc)) acc[key] += point.totals[key]
+      return acc
+    },
+    { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+  )
+  assert.deepEqual(summed, sumBuckets(rows))
+})
+
+test('dailySeries crosses a month boundary', () => {
+  const march = Date.parse('2026-03-01T12:00:00+08:00')
+  assert.deepEqual(
+    dailySeries([], 7, march, TZ).map((point) => point.day),
+    ['2026-02-23', '2026-02-24', '2026-02-25', '2026-02-26', '2026-02-27', '2026-02-28', '2026-03-01'],
+  )
+})
+
+test('dailySeries buckets by the report time zone, not UTC', () => {
+  // 16:30Z on the 12th is 00:30 on the 13th in Shanghai.
+  const late = makeRow({
+    ts: Date.parse('2026-12-12T16:30:00Z'),
+    sessionId: 's1',
+    provider: 'p',
+    model: 'm',
+    turn: 1,
+    step: 1,
+    usage: { inputTokens: 10, outputTokens: 1, cacheReadTokens: 5 },
+    timeZone: TZ,
+  })
+  const series = dailySeries([late], 7, NOW, TZ)
+  assert.equal(series.at(-1).day, '2026-12-13')
+  assert.equal(series.at(-1).count, 1)
+  assert.equal(series.at(-1).metrics.total, 16)
+})
+
+test('dailySeries with days=1 returns only today', () => {
+  assert.deepEqual(
+    dailySeries([], 1, NOW, TZ).map((point) => point.day),
+    ['2026-12-13'],
+  )
+})
+
+test('dailySeries returns all-zero days when there are no rows', () => {
+  const series = dailySeries([], 30, NOW, TZ)
+  assert.equal(series.length, 30)
+  assert.ok(series.every((point) => point.count === 0 && point.metrics.total === 0))
+  assert.equal(series.at(-1).day, '2026-12-13')
+})
+
+test('dailySeries ignores rows outside the window', () => {
+  const rows = [row({ day: '2026-12-01' }), row({ day: '2026-12-13' })]
+  const series = dailySeries(rows, 7, NOW, TZ)
+  assert.equal(series.reduce((total, point) => total + point.count, 0), 1)
+  assert.equal(series.at(-1).count, 1)
+  assert.equal(series.at(-1).totals.uncachedInput, 100)
 })

@@ -10,7 +10,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import z from '@deepseek-ai/schemastery'
 
 import { createStore } from './store.js'
-import { BUCKETS, cutoffDay, formatTokens, makeRow, rollup, dayKey } from './wire.js'
+import { BUCKETS, cutoffDay, dailySeries, formatTokens, makeRow, rollup, dayKey } from './wire.js'
 
 export const name = 'my-cost'
 
@@ -749,6 +749,9 @@ function mount(ctx, config, mark = () => {}) {
       byModel: snapshot.byModel,
       byProvider: snapshot.byProvider,
       byDay: snapshot.byDay,
+      // The trend view needs one column per day of the window, quiet days
+      // included; `byDay` above only has the days that actually spent tokens.
+      series: dailySeries(kept, window, Date.now(), timeZone),
     }
   }
 

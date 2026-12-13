@@ -196,6 +196,43 @@ export function cutoffDay(nowTs, days, timeZone = LOCAL_TZ) {
   return `${startDate.getUTCFullYear()}-${pad(startDate.getUTCMonth() + 1)}-${pad(startDate.getUTCDate())}`
 }
 
+/**
+ * Dense day series for the trend chart: exactly `days` entries, oldest first,
+ * zero-filled so a quiet day renders an empty column instead of disappearing.
+ *
+ * `rollup().byDay` only has the days that spent tokens, which is right for a
+ * table and wrong for a chart: a missing Tuesday would silently shift every
+ * later bar one day to the left. The window is walked on the same calendar the
+ * report uses (`dayKey`/`cutoffDay`), so the last entry is always today.
+ *
+ * @param {Array<{day:string}>} rows rows already filtered to the window
+ * @param {number} days window length, 1 or more
+ * @param {number} nowTs epoch milliseconds the window ends at
+ * @param {string} [timeZone] IANA zone, defaults to the report zone
+ */
+export function dailySeries(rows, days, nowTs, timeZone = LOCAL_TZ) {
+  const span = Math.max(1, Math.floor(Number(days) || 1))
+  const buckets = new Map()
+  for (const row of rows) {
+    const list = buckets.get(row.day) ?? []
+    list.push(row)
+    buckets.set(row.day, list)
+  }
+  const [year, month, date] = dayKey(nowTs, timeZone).split('-').map(Number)
+  const pad = (value) => String(value).padStart(2, '0')
+  const series = []
+  for (let offset = span - 1; offset >= 0; offset -= 1) {
+    // UTC arithmetic on the local calendar date: DST-free by construction, and
+    // the same trick `cutoffDay` uses so both ends of the window agree.
+    const point = new Date(Date.UTC(year, month - 1, date) - offset * 86_400_000)
+    const day = `${point.getUTCFullYear()}-${pad(point.getUTCMonth() + 1)}-${pad(point.getUTCDate())}`
+    const list = buckets.get(day) ?? []
+    const totals = sumBuckets(list)
+    series.push({ day, count: list.length, totals, metrics: metricsOf(totals) })
+  }
+  return series
+}
+
 /** Compact number for the tab and the model-facing report. */
 export function formatTokens(value) {
   const number = Math.max(0, Number(value) || 0)
