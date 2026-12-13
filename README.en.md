@@ -15,8 +15,9 @@ Numbers only, no money.
 
 **English** · [中文](README.md)
 
-> **Requirements**: DSH `>= 0.3.0-rc.1` (**0.3.x only**; a 0.2.x host refuses this plugin
-> through its manifest), Node `^22.19.0 || >=24.0.0`.
+> **Requirements**: DSH `>= 0.3.0-rc.1` (verified on 0.3.0-rc.1; an earlier 0.2.x host
+> sits below that floor and is refused by the plugin's version requirement), Node
+> `^22.19.0 || >=24.0.0`.
 
 ## What it does
 

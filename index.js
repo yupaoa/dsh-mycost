@@ -202,14 +202,25 @@ function mount(ctx, config, mark = () => {}) {
    * over the selected units and returns their wire views, which is what the read
    * sites below want: `tokenUsage`'s view *is* its totals slice and
    * `modelSelection`'s keeps `lastUsed`, so both keep their `?.totals ?? x` /
-   * `?.lastUsed ?? x` tolerance. A unit whose transition threw leaves its key
-   * out of `values` and sets the block's `error`; the read itself never throws,
-   * and an absent key is a skip, never a zero.
+   * `?.lastUsed ?? x` tolerance.
+   *
+   * A unit whose transition threw is the one place the host is not helpful: it
+   * keeps the key in `values` — holding the view of the prefix that unit
+   * accepted — and flags it in `meta[key].error` (`session-projection`
+   * `index.ts:573-576`). That prefix belongs to an earlier cut, so this helper
+   * drops the key and lets the caller skip the session. The read can also throw
+   * out of `viewSchema.parse`, so it stays wrapped.
    */
   function snapshotValues(session) {
     if (typeof projections?.getProjections !== 'function') return undefined
     try {
-      return projections.getProjections(session, PROJECTION_KEYS)?.values
+      const block = projections.getProjections(session, PROJECTION_KEYS)
+      const values = {}
+      for (const [key, value] of Object.entries(block?.values ?? {})) {
+        if (block?.meta?.[key]?.error === true) continue
+        values[key] = value
+      }
+      return values
     } catch (error) {
       warn(`my-cost: projection read failed: ${error?.message ?? error}`)
       return undefined
@@ -332,7 +343,24 @@ function mount(ctx, config, mark = () => {}) {
       // A fork is imported even when it already has rows: its ledger may be short of
       // the baseline it inherited, and topping that up is idempotent.
       const isFork = sessionId ? seedParentOf(session, sessionId) !== null : false
-      if (!sessionId || seen.has(sessionId) || !usage || !route || (stored.has(sessionId) && !isFork)) {
+      // A route needs both halves: `modelSelection`'s view is `{lastUsed, next}`,
+      // so a session that never ran is `{lastUsed: null}` — truthy, but no route.
+      const hasRoute = Boolean(route?.provider) && Boolean(route?.model)
+      // `tokenUsage` initialises to zeros and is checkpointed that way, so a
+      // truthy block can carry no spend at all. Importing it would book a call
+      // that never happened and start the next delta from the wrong baseline.
+      const spent = usage
+        ? ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens']
+            .reduce((sum, key) => sum + (Number(usage[key]) || 0), 0)
+        : 0
+      if (
+        !sessionId ||
+        seen.has(sessionId) ||
+        !usage ||
+        !hasRoute ||
+        spent <= 0 ||
+        (stored.has(sessionId) && !isFork)
+      ) {
         skipped += 1
         continue
       }

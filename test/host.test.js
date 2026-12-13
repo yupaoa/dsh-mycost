@@ -32,11 +32,19 @@ const COLD_CREATED_AT = daysAgo(9)
 const COLD_PROMPT_AT = daysAgo(3)
 
 /** Minimal Cordis-shaped context: records listeners, effects, tools and RPC. */
-function fakeContext({ sessions = [], cold = [], projections: projectionsOf, cached: cachedOf } = {}) {
+function fakeContext({
+  sessions = [],
+  cold = [],
+  projections: projectionsOf,
+  cached: cachedOf,
+  deferProjections = false,
+} = {}) {
   const listeners = new Map()
   const tools = []
   const effects = []
   const registered = []
+  /** Inject callbacks held back to model a service that is not up yet. */
+  const deferred = []
   const ctx = {
     logger: () => ({ warn: () => {} }),
     get: (key) => (key === 'sessions' ? { list: async () => sessions } : undefined),
@@ -49,7 +57,11 @@ function fakeContext({ sessions = [], cold = [], projections: projectionsOf, cac
       effects.push(dispose)
       return () => {}
     },
-    inject(_deps, callback) {
+    inject(deps, callback) {
+      if (deferProjections && deps.includes('sessionProjections')) {
+        deferred.push(callback)
+        return
+      }
       callback(scoped)
     },
     tools: {
@@ -113,6 +125,10 @@ function fakeContext({ sessions = [], cold = [], projections: projectionsOf, cac
     registered,
     routes,
     sessions,
+    /** Bring `sessionProjections` up late, the way the real service does. */
+    releaseProjections() {
+      for (const callback of deferred.splice(0)) callback(scoped)
+    },
     emit(event, session = { id: 's1' }) {
       for (const handler of listeners.get('session/event') ?? []) handler(session, event)
     },
@@ -221,19 +237,23 @@ test('backfill imports a cold session from its cached projections', async () => 
   assert.equal(report.totals.cacheRead, 9000)
 })
 
-test('a projection block carrying an error still imports the healthy sessions', async () => {
-  // A unit whose transition threw reports `meta.error` and surfaces the thrown
-  // value as the block's `error`; the other keys stay readable. The thown-over
-  // session has no `tokenUsage`, so it must be skipped rather than written as a
-  // row of zeros, and the healthy session beside it must still land.
+test('a stalled tokenUsage unit is not imported from its accepted prefix', async () => {
+  // rc.1 keeps the key in `values` when a unit's transition threw — it carries
+  // the view of the prefix the unit accepted — and flags it in `meta[key].error`
+  // (session-projection/src/index.ts:573-576). That prefix is a snapshot of an
+  // earlier point, so writing it would put tokens on the wrong day and start the
+  // next delta from a baseline that belongs to another moment.
   const harness = await boot({
-    sessions: [listed('s-ok'), listed('s-thrown')],
+    sessions: [listed('s-ok'), listed('s-stalled')],
     projections: (session) =>
-      session.id === 's-thrown'
+      session.id === 's-stalled'
         ? {
             asOfSeq: 0,
-            values: { modelSelection: { lastUsed: { provider: 'deepseek', model: 'ghost' } } },
-            meta: { tokenUsage: { seq: 0, error: true } },
+            values: {
+              tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+              modelSelection: { lastUsed: { provider: 'deepseek', model: 'stalled' } },
+            },
+            meta: { tokenUsage: { seq: 3, error: true } },
             error: new Error('tokenUsage transition threw'),
           }
         : {
@@ -246,8 +266,66 @@ test('a projection block carrying an error still imports the healthy sessions', 
   })
   await harness.rpc('backfill', {})
   const report = await harness.rpc('report', {})
-  assert.equal(report.count, 1, 'only the readable session is imported')
-  assert.equal(report.byModel[0].model, 'ecnu-max')
+  assert.equal(report.count, 1, 'only the session with a trustworthy read is imported')
+  assert.deepEqual(report.byModel.map((row) => row.model), ['ecnu-max'])
+})
+
+test('a session that never spent a token is not imported as a zero row', async () => {
+  // rc.1's tokenUsage unit initialises to zeros and checkpoints that row
+  // (token-meter/src/usage-projection.ts:115), so a created-but-unused session
+  // arrives as a truthy all-zero block. It must not become a "call".
+  const harness = await boot({
+    sessions: [],
+    cold: [
+      coldHeader('s-blank', {
+        values: {
+          tokenUsage: { totals: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } },
+          modelSelection: { lastUsed: { provider: 'xiaomi', model: 'mimo-v2.6-flash' } },
+          sessionListMetadata: { blank: true, lastPromptAt: null },
+        },
+      }),
+      coldHeader('s-ok'),
+    ],
+  })
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 1, 'the untouched session is skipped')
+  assert.equal(report.count, report.backfilled + report.live)
+})
+
+test('a session without a last-used route is not filed under unknown', async () => {
+  const harness = await boot({
+    sessions: [],
+    cold: [
+      coldHeader('s-no-route', {
+        values: {
+          tokenUsage: { totals: { uncachedInputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 30 } },
+          modelSelection: { lastUsed: null, next: null },
+        },
+      }),
+      coldHeader('s-ok'),
+    ],
+  })
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 1)
+  assert.ok(
+    report.byModel.every((row) => row.provider !== 'unknown' && row.model !== 'unknown'),
+    'no unknown provider/model group',
+  )
+})
+
+test('cold history comes back when sessionProjections arrives after the first pass', async () => {
+  const harness = await boot({ sessions: [], cold: [coldHeader('s-late')], deferProjections: true })
+  await harness.rpc('backfill', {})
+  assert.equal((await harness.rpc('report', {})).count, 0, 'nothing is readable before the registry exists')
+  harness.releaseProjections()
+  let count = 0
+  for (let attempt = 0; attempt < 50 && count === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    count = (await harness.rpc('report', {})).count
+  }
+  assert.equal(count, 1, 'the later inject re-runs the scan and recovers the session')
 })
 
 test('backfill skips sessions without usage or without a last-used model', async () => {
