@@ -18,7 +18,7 @@ test('the manifest declares the dsh floor this code needs', async () => {
   assert.equal(value.engines.dsh, '>=0.3.0-rc.1')
 })
 
-test('the manifest carries the breaking major bump', async () => {
+test('the manifest version tracks the shipped feature set', async () => {
   const value = await manifest()
-  assert.equal(value.version, '0.2.0')
+  assert.equal(value.version, '0.3.0', '0.3.0 adds the daily trend view')
 })

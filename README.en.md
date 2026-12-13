@@ -41,6 +41,17 @@ Numbers only, no money.
 - 🖥️ **Its own Settings section**: Settings → **Token 用量**, with its own bar-chart
   glyph in the left nav.
   The window you looked at last is remembered and reopened next time.
+- 📈 **Trend view**: the first button in the header, `▮▮▮ Trend`, is drawn in the brand
+  accent (the three window chips stay neutral) because it switches the *view*, not the
+  window. It turns the page into stacked daily columns: column height is that day's total,
+  and the **left axis labels token counts at 100% / 75% / 50% / 25% / 0 of the busiest day**
+  with dashed gridlines, while the three fills inside a column are the hit / miss / output
+  makeup. A day without usage keeps a full-height light track, so a gap never shifts the
+  following days left. The header's 今天 / 7 / 30 chips stay put and belong to the summary;
+  the trend's own **7 / 30 switch sits under the chart** and remembers its own window.
+  A date label hangs off its own column rather than a second grid, so it always lines up;
+  the 30-day view prints the day number under every bar and the month only where the
+  calendar turns (plus the first bar).
 - 🛠️ **`usage_report` tool**: lets the model answer "how many tokens did I use",
   optionally filtered by days and model.
 - 🔒 **Read-only towards model state**: declares no tools, skills or model selection;

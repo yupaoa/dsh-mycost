@@ -128,7 +128,7 @@ window.__ModuleLoader__.load({
         boxSizing: 'border-box',
       },
       card: {
-        border: '1px solid var(--dsh-border, rgba(128,128,128,.28))',
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
         borderRadius: '8px',
         padding: '10px',
       },
@@ -148,8 +148,10 @@ window.__ModuleLoader__.load({
       switcher: { display: 'flex', gap: '6px', alignItems: 'center', flexShrink: 0 },
       chip: (active) => ({
         cursor: 'pointer',
-        border: '1px solid var(--dsh-border, rgba(128,128,128,.28))',
-        background: active ? 'var(--dsh-accent, rgba(76,139,245,.16))' : 'transparent',
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+        background: active
+          ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8bf5) 12%, transparent)'
+          : 'transparent',
         color: 'inherit',
         borderRadius: '999px',
         padding: '2px 10px',
@@ -158,6 +160,101 @@ window.__ModuleLoader__.load({
         // header text next to them grows.
         whiteSpace: 'nowrap',
         flexShrink: 0,
+      }),
+      // The trend button opens a different *view*, not another window, so it is
+      // drawn in the brand accent while the three window chips stay neutral.
+      trendChip: (active) => ({
+        cursor: 'pointer',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        border: '1px solid var(--dsw-alias-brand-primary, #4c8bf5)',
+        background: active
+          ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8bf5) 16%, transparent)'
+          : 'transparent',
+        color: 'var(--dsw-alias-brand-primary, #4c8bf5)',
+        borderRadius: '999px',
+        padding: '2px 10px',
+        fontSize: '11px',
+        whiteSpace: 'nowrap',
+        flexShrink: 0,
+      }),
+      rule: {
+        width: '1px',
+        height: '14px',
+        background: 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+        flexShrink: 0,
+      },
+      // The trend chart is a grid of equal columns, one per day. Every column
+      // keeps a full-height track so a quiet day reads as "nothing happened
+      // here" rather than vanishing and shifting its neighbours left.
+      trendChart: { display: 'grid', alignItems: 'end', gap: '2px', height: '168px', marginTop: '10px' },
+      trendColumn: {
+        position: 'relative',
+        height: '100%',
+        display: 'flex',
+        alignItems: 'flex-end',
+        justifyContent: 'center',
+        minWidth: 0,
+      },
+      // Named apart from `track` / `fill` above on purpose: those two style the
+      // magnitude bars in the model and provider tables.
+      trendTrack: { position: 'absolute', inset: 0, borderRadius: '3px', background: 'rgba(128,128,128,.14)' },
+      trendBar: {
+        width: 'min(100%, 26px)',
+        borderRadius: '3px 3px 0 0',
+        overflow: 'hidden',
+        display: 'flex',
+        flexDirection: 'column-reverse',
+      },
+      // The date hangs off its own column, not off a second grid: two grids with
+      // the same template still drifted, one grid with the label inside cannot.
+      trendTick: {
+        position: 'absolute',
+        top: 'calc(100% + 6px)',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        lineHeight: 1.15,
+        whiteSpace: 'nowrap',
+        opacity: 0.66,
+        fontVariantNumeric: 'tabular-nums',
+      },
+      trendMonth: { fontSize: '10px', opacity: 0.8 },
+      // The plot is a fixed-height box with its own left axis: the axis labels
+      // and the gridlines are both positioned by percentage, so a label always
+      // sits on its line even when the card is resized.
+      trendPlot: { display: 'flex', gap: '10px', height: '184px', marginTop: '10px' },
+      trendAxis: { position: 'relative', width: '62px', flexShrink: 0 },
+      trendAxisLabel: {
+        position: 'absolute',
+        right: 0,
+        fontSize: '12px',
+        opacity: 0.62,
+        fontVariantNumeric: 'tabular-nums',
+        whiteSpace: 'nowrap',
+      },
+      trendPlotArea: { position: 'relative', flex: '1 1 auto', minWidth: 0 },
+      trendGridline: {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        borderTop: '1px dashed rgba(128,128,128,.26)',
+      },
+      trendRange: { display: 'flex', gap: '6px', justifyContent: 'center', marginTop: '12px' },
+      segment: (active) => ({
+        cursor: 'pointer',
+        border: `1px solid ${active ? 'transparent' : 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))'}`,
+        background: active
+          ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8bf5) 16%, transparent)'
+          : 'transparent',
+        color: 'inherit',
+        borderRadius: '999px',
+        padding: '4px 16px',
+        fontSize: '13px',
+        whiteSpace: 'nowrap',
       }),
       list: { display: 'flex', flexDirection: 'column', gap: '6px' },
       item: { display: 'flex', flexDirection: 'column', gap: '2px' },
@@ -170,7 +267,7 @@ window.__ModuleLoader__.load({
       button: {
         cursor: 'pointer',
         borderRadius: '6px',
-        border: '1px solid var(--dsh-border, rgba(128,128,128,.28))',
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
         background: 'transparent',
         color: 'inherit',
         padding: '4px 10px',
@@ -332,26 +429,32 @@ window.__ModuleLoader__.load({
     /** Windows offered by the page; 1 means today. */
     const WINDOWS = [1, 7, 30]
 
+    /** The trend view needs at least two columns, so it offers 7 and 30 only. */
+    const TREND_WINDOWS = [7, 30]
+
     /** How often an open page re-checks the window while it sits idle. */
     const AUTO_REFRESH_MS = 60 * 1000
 
     /** Where the last chosen window is remembered, so the page reopens on it. */
     const WINDOW_KEY = 'dsh-mycost:window'
 
+    /** The trend view remembers its own window; the summary window is untouched. */
+    const TREND_KEY = 'dsh-mycost:trend-window'
+
     /** Storage can throw (private mode, sandboxed iframe); never let that break the page. */
-    const readStoredWindow = () => {
+    const readStored = (key, allowed, fallback) => {
       try {
-        const raw = globalThis.localStorage?.getItem(WINDOW_KEY)
+        const raw = globalThis.localStorage?.getItem(key)
         const value = Number.parseInt(raw ?? '', 10)
-        return WINDOWS.includes(value) ? value : null
+        return allowed.includes(value) ? value : fallback
       } catch {
-        return null
+        return fallback
       }
     }
 
-    const storeWindow = (value) => {
+    const store = (key, value) => {
       try {
-        globalThis.localStorage?.setItem(WINDOW_KEY, String(value))
+        globalThis.localStorage?.setItem(key, String(value))
       } catch {
         /* remembering is a nicety, not a requirement */
       }
@@ -377,15 +480,15 @@ window.__ModuleLoader__.load({
      * the label stays muted and the value keeps its own weight, so the three
      * figures under the ring can be read without leaning in.
      */
-    function Legend({ color, label, value }) {
+    function Legend({ color, label, value, labelSize = 12.5, valueSize = 13.5, swatchSize = 10 }) {
       return h(
         'span',
         { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' } },
         h('span', {
-          style: { width: '10px', height: '10px', borderRadius: '3px', background: color, flexShrink: 0 },
+          style: { width: `${swatchSize}px`, height: `${swatchSize}px`, borderRadius: '3px', background: color, flexShrink: 0 },
         }),
-        h('span', { style: { fontSize: '12.5px', opacity: 0.85 } }, label),
-        h('span', { style: { fontSize: '13.5px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, value),
+        h('span', { style: { fontSize: `${labelSize}px`, opacity: 0.85 } }, label),
+        h('span', { style: { fontSize: `${valueSize}px`, fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, value),
       )
     }
 
@@ -458,13 +561,203 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** `2026-12-07` → `12/7`: the axis only ever needs month and day. */
+    function dayLabel(day) {
+      const [, month, date] = String(day).split('-')
+      return `${Number(month)}/${Number(date)}`
+    }
+
+    /** The three makeup legs, in the order they stack (bottom to top). */
+    const LEGS = ['hit', 'miss', 'output']
+
+    function legStyle(leg) {
+      if (leg === 'miss') return css.segMiss
+      if (leg === 'output') return css.segOut
+      return css.segHit
+    }
+
+    /** Hover text: the date, the day's total, and its three-way makeup. */
+    function tooltipOf(point, t) {
+      const shares = point.metrics?.shares ?? {}
+      const parts = LEGS.map((leg) => `${t(leg)} ${share(shares[leg])}`)
+      return `${dayLabel(point.day)} · ${tokens(point.metrics?.total)} · ${parts.join(' / ')}`
+    }
+
+    /** The axis ticks, top to bottom: 100% of the peak down to zero. */
+    const MARKS = [1, 0.75, 0.5, 0.25, 0]
+
+    /**
+     * One stacked column per day: the column's height is that day's total scaled
+     * to the window peak, and the fills inside it are the hit / miss / output
+     * makeup. The track behind every column is what makes a quiet day visible —
+     * without it the grid would look like a shorter window, not a gap.
+     *
+     * The left axis is what turns a pretty shape into a readable one: the peak
+     * day is the top line, so a column's height can be read as a token count
+     * instead of only as "bigger than the next one".
+     */
+    function TrendChart({ series, t }) {
+      const points = Array.isArray(series) ? series : []
+      const peak = points.reduce((max, point) => Math.max(max, point.metrics?.total ?? 0), 0)
+      const columns = `repeat(${Math.max(1, points.length)}, minmax(0, 1fr))`
+      // A month of columns is ~28px each, so the date goes on two lines: the day
+      // number always, the month only where the calendar turns (plus the first
+      // one). A single `M/D` per column got clipped to "11" at 30 columns.
+      const dense = points.length > 10
+      return h(
+        'div',
+        { style: { paddingBottom: '30px' } },
+        h(
+          'div',
+          { style: css.trendPlot },
+          h(
+            'div',
+            { 'data-role': 'trend-axis', style: css.trendAxis },
+            ...MARKS.map((mark) =>
+              h(
+                'span',
+                {
+                  key: mark,
+                  'data-role': 'trend-axis-label',
+                  'data-mark': String(mark),
+                  // Centred on its gridline: a plain `top` would drop the top
+                  // label above the card and the zero label onto the dates.
+                  style: { ...css.trendAxisLabel, top: `${(1 - mark) * 100}%`, transform: 'translateY(-50%)' },
+                },
+                tokens(peak * mark),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { style: css.trendPlotArea },
+            ...MARKS.map((mark) =>
+              h('div', {
+                key: mark,
+                'data-role': 'trend-gridline',
+                'data-mark': String(mark),
+                style: { ...css.trendGridline, top: `${(1 - mark) * 100}%` },
+              }),
+            ),
+            h(
+              'div',
+              {
+                'data-role': 'trend-chart',
+                role: 'img',
+                'aria-label': t('trendAria'),
+                style: { ...css.trendChart, gridTemplateColumns: columns, position: 'absolute', inset: 0, marginTop: 0 },
+              },
+              ...points.map((point, index) => {
+                const total = point.metrics?.total ?? 0
+                const shares = point.metrics?.shares ?? {}
+                const ratio = peak > 0 ? total / peak : 0
+                const [, month, date] = String(point.day).split('-')
+                const previous = index > 0 ? String(points[index - 1].day).split('-')[1] : null
+                // A 30-day window is dated day-by-day with the month only where
+                // the calendar turns; a week reads better as one `M/D` line.
+                const turnsMonth = index === 0 || month !== previous
+                return h(
+                  'div',
+                  {
+                    key: point.day,
+                    'data-role': 'trend-col',
+                    'data-day': point.day,
+                    // Labels hang off the column itself, so a date can never
+                    // drift away from its bar the way two parallel grids did.
+                    style: { ...css.trendColumn, overflow: 'visible' },
+                    title: tooltipOf(point, t),
+                  },
+                  h('div', { key: 'track', style: css.trendTrack }),
+                  ratio > 0
+                    ? h(
+                        'div',
+                        {
+                          key: 'bar',
+                          'data-role': 'trend-bar',
+                          'data-day': point.day,
+                          // minHeight is in px on purpose: a 0.15% day still has to
+                          // be seen, but its height must stay proportional.
+                          style: { ...css.trendBar, height: `${ratio * 100}%`, minHeight: '2px' },
+                        },
+                        ...LEGS.map((leg) => {
+                          const part = Math.max(0, Number(shares[leg]) || 0)
+                          return h('div', {
+                            key: leg,
+                            'data-leg': leg,
+                            style: {
+                              ...legStyle(leg),
+                              height: `${part * 100}%`,
+                              minHeight: part > 0 ? '1px' : 0,
+                              flexShrink: 0,
+                            },
+                          })
+                        }),
+                      )
+                    : null,
+                  h(
+                    'span',
+                    { key: 'date', 'data-role': 'trend-tick', 'data-day': point.day, style: css.trendTick },
+                    dense
+                      ? h(
+                          'span',
+                          { key: 'day', style: { fontSize: '11px' } },
+                          String(Number(date)),
+                        )
+                      : h('span', { key: 'day', style: { fontSize: '12px' } }, `${Number(month)}/${Number(date)}`),
+                    dense && turnsMonth
+                      ? h(
+                          'span',
+                          { key: 'month', 'data-role': 'trend-month', style: css.trendMonth },
+                          `${Number(month)}${t('monthUnit')}`,
+                        )
+                      : null,
+                  ),
+                )
+              }),
+            ),
+          ),
+        ),
+      )
+    }
+
+    /** Peak day, daily average, and how many days actually spent tokens. */
+    function trendStats(series) {
+      const points = Array.isArray(series) ? series : []
+      let total = 0
+      let active = 0
+      let peak = null
+      for (const point of points) {
+        const value = point.metrics?.total ?? 0
+        total += value
+        if ((point.count ?? 0) > 0) active += 1
+        if (peak === null || value > (peak.metrics?.total ?? 0)) peak = point
+      }
+      return {
+        days: points.length,
+        total,
+        active,
+        peak,
+        average: points.length > 0 ? total / points.length : 0,
+      }
+    }
+
     function SettingsSection(props) {
       const rpc = props.rpc
       const t = props.t
       const [state, setState] = React.useState({ loading: true, data: null, error: null })
-      // Reopen on whatever window was last used; 30 days stays the first-run default.
-      const [days, setDays] = React.useState(() => readStoredWindow() ?? 30)
+      // Two windows, two memories: the summary page keeps whatever window you
+      // read it on, the trend view keeps its own 7/30. Entering and leaving the
+      // trend view therefore never disturbs the window you were looking at.
+      const [view, setView] = React.useState('summary')
+      const [days, setDays] = React.useState(() => readStored(WINDOW_KEY, WINDOWS, 30))
+      const [trendDays, setTrendDays] = React.useState(() => readStored(TREND_KEY, TREND_WINDOWS, 7))
       const [busy, setBusy] = React.useState(false)
+      // One ticket per request. Two reads can be in flight at once (a window
+      // switch plus an auto-refresh tick, or a fast 7 → 30 → 7); without this the
+      // slower, older answer would land last and put the wrong window on screen.
+      const [ticket] = React.useState(() => ({ seq: 0 }))
+      /** The window whose numbers this view asks the host for. */
+      const requested = view === 'trend' ? trendDays : days
 
       const load = React.useCallback(
         async (window, { silent = false } = {}) => {
@@ -472,43 +765,53 @@ window.__ModuleLoader__.load({
             setState({ loading: false, data: null, error: t('noRpc') })
             return
           }
+          ticket.seq += 1
+          const seq = ticket.seq
           if (!silent) setState((prev) => ({ ...prev, loading: true, error: null }))
           try {
             const data = await rpcCall(rpc, 'report', { days: window })
+            if (seq !== ticket.seq) return
             // A malformed payload degrades to an error line, never to a throw.
-            if (!data || typeof data.count !== 'number' || !data.metrics || !Array.isArray(data.byModel)) {
+            if (
+              !data ||
+              typeof data.count !== 'number' ||
+              !data.metrics ||
+              !Array.isArray(data.byModel) ||
+              !Array.isArray(data.series)
+            ) {
               throw new Error(t('badPayload'))
             }
             setState({ loading: false, data, error: null })
           } catch (error) {
+            if (seq !== ticket.seq) return
             // A background tick must not replace good numbers with an error
             // banner; only an explicit load may do that.
             if (silent) return
             setState({ loading: false, data: null, error: error?.message ?? String(error) })
           }
         },
-        [rpc, t],
+        [rpc, t, ticket],
       )
 
       React.useEffect(() => {
-        void load(days)
-      }, [load, days])
+        void load(requested)
+      }, [load, requested])
 
       // The windows are computed from the current date on the host, so a page
       // left open across midnight would keep showing yesterday's "today". Poll
       // quietly: no spinner, and a failed tick leaves the last good numbers up.
       React.useEffect(() => {
-        const id = setInterval(() => void load(days, { silent: true }), AUTO_REFRESH_MS)
+        const id = setInterval(() => void load(requested, { silent: true }), AUTO_REFRESH_MS)
         id?.unref?.()
         return () => clearInterval(id)
-      }, [load, days])
+      }, [load, requested])
 
       const rescan = async () => {
         if (!rpc || busy) return
         setBusy(true)
         try {
           await rpcCall(rpc, 'backfill', undefined)
-          await load(days)
+          await load(requested)
         } catch (error) {
           setState({ loading: false, data: null, error: error?.message ?? String(error) })
         } finally {
@@ -534,15 +837,51 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: css.switcher },
+          // The trend view is a different question ("how did this week go?"),
+          // not another window, so it sits before the windows, carries the brand
+          // accent, and a rule separates the two purposes.
+          h(
+            'button',
+            {
+              key: 'trend',
+              'data-role': 'trend-toggle',
+              style: css.trendChip(view === 'trend'),
+              title: t('trendHint'),
+              onClick: () => setView(view === 'trend' ? 'summary' : 'trend'),
+            },
+            h(
+              'svg',
+              {
+                viewBox: '0 0 12 12',
+                width: 10,
+                height: 10,
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 1.6,
+                strokeLinecap: 'round',
+                'aria-hidden': 'true',
+                focusable: 'false',
+              },
+              h('path', { key: 'a', d: 'M2.6 9.4V6.2' }),
+              h('path', { key: 'b', d: 'M6 9.4V3.4' }),
+              h('path', { key: 'c', d: 'M9.4 9.4V4.9' }),
+            ),
+            t('trend'),
+          ),
+          h('span', { key: 'rule', style: css.rule }),
+          // The three windows are always here, in both views. Picking one is a
+          // summary action — the trend view carries its own 7 / 30 switch under
+          // the chart, so the header never changes shape on you.
           ...WINDOWS.map((value) =>
             h(
               'button',
               {
                 key: String(value),
-                style: css.chip(days === value),
+                style: css.chip(view === 'summary' && days === value),
                 onClick: () => {
-                  storeWindow(value)
+                  store(WINDOW_KEY, value)
                   setDays(value)
+                  setView('summary')
                 },
               },
               windowLabel(value, t),
@@ -582,7 +921,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: { ...css.switcher, marginTop: '8px' } },
-              h('button', { style: css.button, onClick: () => void load(days) }, t('retry')),
+              h('button', { style: css.button, onClick: () => void load(requested) }, t('retry')),
               rescanButton,
             ),
           ),
@@ -593,6 +932,18 @@ window.__ModuleLoader__.load({
       }
       const data = state.data
       if (!data) return h('div', { style: css.body }, header)
+      // Only the trend view refuses a payload from another window: its column
+      // count *is* the window, so a 30-day read drawn under an active "7 天" chip
+      // looks like a bug. The summary deliberately keeps the last numbers up
+      // while the next window loads — same page, same shape, no flashing.
+      if (view === 'trend' && data.days !== requested) {
+        return h(
+          'div',
+          { style: css.body },
+          header,
+          h('div', { style: css.card }, h('div', { style: css.muted }, t('loading'))),
+        )
+      }
       if (data.count === 0) {
         return h(
           'div',
@@ -620,99 +971,206 @@ window.__ModuleLoader__.load({
         metrics: item.metrics,
       }))
 
+      const heroCard = h(
+        'div',
+        { style: css.card },
+        // Hero block: the total over a centred ring. The ring's arcs are the
+        // token makeup, its centre is the cache hit rate with its own label.
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', marginTop: '4px' } },
+          h('div', { style: css.hero }, tokens(metrics.total)),
+          h('div', { style: { ...css.muted, fontSize: '11px' } }, t('tokensTotal')),
+          h('div', { style: { marginTop: '8px' } }, h(StructureRing, { metrics, label: t('hitRate') })),
+        ),
+        // Below the hero everything reads as a centred stack, so the card is
+        // symmetric instead of a centred ring over left-hugging text.
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'center',
+              gap: '8px 26px',
+              marginTop: '12px',
+            },
+          },
+          h(Legend, { color: css.segHit.background, label: t('hit'), value: tokens(data.totals.cacheRead) }),
+          h(Legend, { color: css.segMiss.background, label: t('miss'), value: tokens(miss) }),
+          h(Legend, { color: css.segOut.background, label: t('output'), value: tokens(data.totals.output) }),
+        ),
+        // The two ratios sit in their own block at reading size: they are the
+        // numbers checked most often, so they are not footnote-sized. Label
+        // and value stay glued together instead of being pushed to opposite
+        // edges.
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px', marginTop: '6px' } },
+          h(
+            'div',
+            { style: { ...css.ratioRow, fontSize: '13px' } },
+            h('span', { style: css.muted }, t('inOut')),
+            h('span', { style: css.figure }, ratio(data.totals.cacheRead + miss, data.totals.output)),
+          ),
+          h(
+            'div',
+            { style: { ...css.ratioRow, fontSize: '13px' } },
+            h('span', { style: css.muted }, t('structureRatio')),
+            h(
+              'span',
+              { style: css.figure },
+              tripleRatio(data.totals.cacheRead, miss, data.totals.output),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { style: { ...css.muted, fontSize: '10.5px', marginTop: '6px', textAlign: 'center' } },
+          h('span', null, `${data.count} ${t('calls')} · ${windowLabel(data.days, t)}`),
+        ),
+      )
+
+      const dataSourceCard = h(
+        'div',
+        { style: css.card },
+        h(
+          'div',
+          { style: { ...css.rowFlex, fontWeight: 600, marginBottom: '6px' } },
+          h('span', null, t('source')),
+          rescanButton,
+        ),
+        h(
+          'div',
+          { style: { ...css.muted, fontSize: '11px', display: 'flex', flexDirection: 'column', gap: '2px' } },
+          h('span', { style: css.truncate, title: data.file }, data.file),
+          h(
+            'span',
+            null,
+            `${t('coverage')} ${data.count} ${t('calls')} · ${t('retention')} ${data.retentionDays} ${t('daysUnit')} · ${data.timeZone}`,
+          ),
+          h(
+            'span',
+            null,
+            `${t('backfillShort')} ${data.backfilled} · ${t('liveShort')} ${data.live ?? 0}${
+              data.droppedForMissingRoute > 0 ? ` · ${t('dropped')} ${data.droppedForMissingRoute}` : ''
+            }`,
+          ),
+          data.backfilled > 0 ? h('span', null, t('backfillNote').replace('{n}', String(data.backfilled))) : null,
+        ),
+      )
+
+      // Trend view: the same window, read as a shape instead of a table. The
+      // hero ring and the two dimension tables answer "what is it made of"; the
+      // columns answer "when did it happen", so this view keeps only the chart,
+      // its legend and three one-line facts.
+      if (view === 'trend') {
+        const stats = trendStats(data.series)
+        const peakTotal = stats.peak?.metrics?.total ?? 0
+        return h(
+          'div',
+          { style: css.body },
+          header,
+          h(
+            'div',
+            { style: css.card },
+            h(
+              'div',
+              { style: { ...css.rowFlex, alignItems: 'baseline' } },
+              h(
+                'span',
+                { style: { display: 'inline-flex', alignItems: 'baseline', gap: '10px' } },
+                h('span', { style: { fontSize: '24px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, tokens(metrics.total)),
+                h('span', { style: { fontSize: '14px', opacity: 0.72 } }, t('tokensTotal')),
+              ),
+              h(
+                'span',
+                { style: { display: 'inline-flex', alignItems: 'baseline', gap: '6px', whiteSpace: 'nowrap' } },
+                h('span', { style: { ...css.muted, fontSize: '14px' } }, t('hitRate')),
+                h('span', { style: { fontSize: '16px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, percent(metrics.hitRate)),
+              ),
+            ),
+            h(TrendChart, { series: data.series, t }),
+            // The window switch for this chart sits under it, not in the header:
+            // the header's three windows belong to the summary and stay put.
+            h(
+              'div',
+              { 'data-role': 'trend-range', style: css.trendRange },
+              ...TREND_WINDOWS.map((value) =>
+                h(
+                  'button',
+                  {
+                    key: String(value),
+                    'data-role': 'trend-range-option',
+                    style: css.segment(trendDays === value),
+                    onClick: () => {
+                      store(TREND_KEY, value)
+                      setTrendDays(value)
+                    },
+                  },
+                  windowLabel(value, t),
+                ),
+              ),
+            ),
+            h(
+              'div',
+              {
+                style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '10px 28px', marginTop: '14px' },
+              },
+              h(Legend, {
+                color: css.segHit.background,
+                label: t('hit'),
+                value: tokens(data.totals.cacheRead),
+                labelSize: 14,
+                valueSize: 15,
+                swatchSize: 11,
+              }),
+              h(Legend, {
+                color: css.segMiss.background,
+                label: t('miss'),
+                value: tokens(miss),
+                labelSize: 14,
+                valueSize: 15,
+                swatchSize: 11,
+              }),
+              h(Legend, {
+                color: css.segOut.background,
+                label: t('output'),
+                value: tokens(data.totals.output),
+                labelSize: 14,
+                valueSize: 15,
+                swatchSize: 11,
+              }),
+            ),
+            h(
+              'div',
+              {
+                style: {
+                  ...css.muted,
+                  fontSize: '13px',
+                  marginTop: '12px',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '2px 22px',
+                  justifyContent: 'center',
+                },
+              },
+              h('span', null, `${t('trendPeak')} ${peakTotal > 0 ? `${dayLabel(stats.peak.day)} · ${tokens(peakTotal)}` : '—'}`),
+              h('span', null, `${t('trendAverage')} ${tokens(stats.average)}`),
+              h('span', null, `${t('trendActive')} ${stats.active} / ${stats.days}`),
+            ),
+          ),
+        )
+      }
+
       return h(
         'div',
         { style: css.body },
         header,
-        h(
-          'div',
-          { style: css.card },
-          // Hero block: the total over a centred ring. The ring's arcs are the
-          // token makeup, its centre is the cache hit rate with its own label.
-          h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', marginTop: '4px' } },
-            h('div', { style: css.hero }, tokens(metrics.total)),
-            h('div', { style: { ...css.muted, fontSize: '11px' } }, t('tokensTotal')),
-            h('div', { style: { marginTop: '8px' } }, h(StructureRing, { metrics, label: t('hitRate') })),
-          ),
-          // Below the hero everything reads as a centred stack, so the card is
-          // symmetric instead of a centred ring over left-hugging text.
-          h(
-            'div',
-            {
-              style: {
-                display: 'flex',
-                flexWrap: 'wrap',
-                justifyContent: 'center',
-                gap: '8px 26px',
-                marginTop: '12px',
-              },
-            },
-            h(Legend, { color: css.segHit.background, label: t('hit'), value: tokens(data.totals.cacheRead) }),
-            h(Legend, { color: css.segMiss.background, label: t('miss'), value: tokens(miss) }),
-            h(Legend, { color: css.segOut.background, label: t('output'), value: tokens(data.totals.output) }),
-          ),
-          // The two ratios sit in their own block at reading size: they are the
-          // numbers checked most often, so they are not footnote-sized. Label
-          // and value stay glued together instead of being pushed to opposite
-          // edges.
-          h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px', marginTop: '6px' } },
-            h(
-              'div',
-              { style: { ...css.ratioRow, fontSize: '13px' } },
-              h('span', { style: css.muted }, t('inOut')),
-              h('span', { style: css.figure }, ratio(data.totals.cacheRead + miss, data.totals.output)),
-            ),
-            h(
-              'div',
-              { style: { ...css.ratioRow, fontSize: '13px' } },
-              h('span', { style: css.muted }, t('structureRatio')),
-              h(
-                'span',
-                { style: css.figure },
-                tripleRatio(data.totals.cacheRead, miss, data.totals.output),
-              ),
-            ),
-          ),
-          h(
-            'div',
-            { style: { ...css.muted, fontSize: '10.5px', marginTop: '6px', textAlign: 'center' } },
-            h('span', null, `${data.count} ${t('calls')} · ${windowLabel(data.days, t)}`),
-          ),
-        ),
+        heroCard,
         h(Breakdown, { label: t('byModel'), rows: byModel, grand: metrics.total, t }),
         h(Breakdown, { label: t('byProvider'), rows: byProvider, grand: metrics.total, t }),
-        h(
-          'div',
-          { style: css.card },
-          h(
-            'div',
-            { style: { ...css.rowFlex, fontWeight: 600, marginBottom: '6px' } },
-            h('span', null, t('source')),
-            rescanButton,
-          ),
-          h(
-            'div',
-            { style: { ...css.muted, fontSize: '11px', display: 'flex', flexDirection: 'column', gap: '2px' } },
-            h('span', { style: css.truncate, title: data.file }, data.file),
-            h(
-              'span',
-              null,
-              `${t('coverage')} ${data.count} ${t('calls')} · ${t('retention')} ${data.retentionDays} ${t('daysUnit')} · ${data.timeZone}`,
-            ),
-            h(
-              'span',
-              null,
-              `${t('backfillShort')} ${data.backfilled} · ${t('liveShort')} ${data.live ?? 0}${
-                data.droppedForMissingRoute > 0 ? ` · ${t('dropped')} ${data.droppedForMissingRoute}` : ''
-              }`,
-            ),
-            data.backfilled > 0 ? h('span', null, t('backfillNote').replace('{n}', String(data.backfilled))) : null,
-          ),
-        ),
+        dataSourceCard,
       )
     }
 
@@ -732,31 +1190,31 @@ window.__ModuleLoader__.load({
         guideTitle: 'Token 用量',
         guideDescription: '最近 30 天的缓存命中、未命中与输出用量，可按模型 / 提供商 / 天查看。',
         tokensTotal: '总计 token',
-        window: '最近',
-        days: ' 天',
         hitRate: '缓存命中率',
         hit: '缓存命中',
         miss: '未命中',
         output: '输出',
         byModel: '按模型',
         byProvider: '按提供商',
-        byDay: '按天',
         calls: '次调用',
-        models: '个模型',
-        providers: '个提供商',
         coverage: '覆盖',
         backfillNote: '历史回填按会话最后一次使用的模型归因；之后的新用量实时计入当天。',
         loading: '正在读取用量…',
         empty: '最近还没有记录到用量。发起一次对话后再回来看看。',
-        refresh: '刷新',
         retry: '重试',
         badPayload: '数据格式异常（宿主返回的报文不完整）。',
         noRpc: '数据通道尚未就绪（宿主侧 Connection 未挂载）。',
-        cardTitle: 'Token 用量统计',
         backfillShort: '历史回填',
         liveShort: '实时增量',
         rescan: '重新扫描历史',
         rescanning: '扫描中…',
+        trend: '趋势',
+        trendHint: '切换到按天趋势视图',
+        trendAria: '窗口内每日 token 用量',
+        trendPeak: '峰值',
+        trendAverage: '日均',
+        trendActive: '有记录',
+        monthUnit: '月',
       },
       en: {
         title: 'Token usage',
@@ -771,31 +1229,31 @@ window.__ModuleLoader__.load({
         guideTitle: 'Token usage',
         guideDescription: 'Cache hit, cache miss and output tokens for the last 30 days, by model, provider or day.',
         tokensTotal: 'total tokens',
-        window: 'last',
-        days: ' days',
         hitRate: 'cache hit',
         hit: 'cache hit',
         miss: 'miss',
         output: 'output',
         byModel: 'Model',
         byProvider: 'Provider',
-        byDay: 'Day',
         calls: 'calls',
-        models: 'models',
-        providers: 'providers',
         coverage: 'covering',
         backfillNote: '{n} row(s) come from history backfill, attributed to each session\u2019s last used model.',
         loading: 'Reading usage…',
         empty: 'No usage recorded yet. Send a message and come back.',
-        refresh: 'Refresh',
         retry: 'Retry',
         badPayload: 'Unexpected report payload from the host.',
         noRpc: 'The data channel is not ready (no host Connection).',
-        cardTitle: 'Token usage',
         backfillShort: 'backfilled',
         liveShort: 'live',
         rescan: 'Rescan history',
         rescanning: 'Scanning…',
+        trend: 'Trend',
+        trendHint: 'Switch to the daily trend view',
+        trendAria: 'Daily token usage across the window',
+        trendPeak: 'peak',
+        trendAverage: 'daily avg',
+        trendActive: 'days with usage',
+        monthUnit: '',
       },
     }
 

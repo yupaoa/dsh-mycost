@@ -149,6 +149,34 @@ function fakeCtx() {
   return { ctx, tabs, slots, locale, cleanups }
 }
 
+/** One day of the trend series; `total` 0 is a day that spent nothing. */
+const dayPoint = (day, total, count = total > 0 ? 1 : 0) => ({
+  day,
+  count,
+  totals: {
+    uncachedInput: Math.round(total * 0.05),
+    cacheRead: Math.round(total * 0.94),
+    cacheWrite: 0,
+    output: Math.round(total * 0.01),
+  },
+  metrics: {
+    total,
+    hitRate: total > 0 ? 0.95 : null,
+    shares: { hit: total > 0 ? 0.94 : 0, miss: total > 0 ? 0.05 : 0, output: total > 0 ? 0.01 : 0 },
+  },
+})
+
+/** A real 7-day shape: two quiet days, a mid day and one peak. */
+const WEEK = [
+  dayPoint('2026-12-07', 0),
+  dayPoint('2026-12-08', 1_000_000),
+  dayPoint('2026-12-09', 4_000_000),
+  dayPoint('2026-12-10', 0),
+  dayPoint('2026-12-11', 2_000_000),
+  dayPoint('2026-12-12', 0),
+  dayPoint('2026-12-13', 8_000_000),
+]
+
 const report = {
   days: 30,
   timeZone: 'Asia/Shanghai',
@@ -190,6 +218,7 @@ const report = {
       metrics: { total: 10_500, hitRate: 0.9, shares: { miss: 0.1, hit: 0.9, output: 0.05 } },
     },
   ],
+  series: WEEK,
 }
 
 test('the client module loads through the harness module loader', async () => {
@@ -671,4 +700,350 @@ test('a corrupt remembered window falls back to thirty days', async () => {
   } finally {
     delete globalThis.localStorage
   }
+})
+
+// --------------------------------------------------------------- trend view
+// The trend view answers "how did this week go", a different question from
+// "which window am I reading": its button sits before the three windows and
+// carries the brand accent so it never reads as a fourth window.
+
+/** A dense series of `length` days ending 2026-12-13, with the peak on the last. */
+function seriesFor(length) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return Array.from({ length }, (_, index) => {
+    const date = new Date(Date.UTC(2026, 11, 13) - (length - 1 - index) * 86_400_000)
+    const day = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`
+    return dayPoint(day, index === length - 1 ? 10_000_000 : (index % 3) * 1_000_000)
+  })
+}
+
+/** Boot the section with an RPC that answers with a series matching the window. */
+async function openSection(
+  answer = (payload) => ({ ...report, days: payload?.days ?? 30, series: seriesFor(payload?.days ?? 30) }),
+) {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+  const days = []
+  const rpc = {
+    call: async (channel, endpoint, payload) => {
+      if (endpoint === 'report') days.push(payload?.days)
+      return { ok: true, value: answer(payload) }
+    },
+  }
+  const props = { rpc, t: (name) => name }
+  return { React, Section, props, days }
+}
+
+const labelOf = (element) => [element.props?.children].flat(2).filter((part) => typeof part === 'string').join('')
+
+/** Every string under an element, however deep — a two-line date lives in two spans. */
+const textOf = (element) => {
+  const parts = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node === 'boolean') return
+    if (typeof node === 'string' || typeof node === 'number') return void parts.push(String(node))
+    if (Array.isArray(node)) return node.forEach(walk)
+    walk(node.props?.children ?? [])
+  }
+  walk(element)
+  return parts.join('')
+}
+
+async function enterTrend(React, Section, props) {
+  await React.__settle(Section, props)
+  const toggle = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-toggle')[0]
+  assert.ok(toggle, 'the header should carry a trend toggle')
+  await toggle.props.onClick()
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+}
+
+test('the trend toggle sits before the windows and wears the brand accent', async () => {
+  const { React, Section, props } = await openSection()
+  await React.__settle(Section, props)
+  const buttons = React.__all(Section, props, (element) => element.type === 'button')
+  const labels = buttons.map(labelOf)
+  assert.equal(labels[0], 'trend', 'the trend toggle comes before the window chips')
+  assert.deepEqual(labels.slice(1, 4), ['today', '7 daysUnit', '30 daysUnit'])
+
+  const style = buttons[0].props.style
+  assert.match(String(style.color), /--dsw-alias-brand-primary/, 'the toggle borrows the brand accent')
+  assert.match(String(style.border), /--dsw-alias-brand-primary/)
+  assert.doesNotMatch(
+    JSON.stringify(buttons[1].props.style),
+    /--dsh-accent|--dsh-border/,
+    'no legacy token names next to it',
+  )
+})
+
+test('the page still opens on the summary, with the ring and without a chart', async () => {
+  const { React, Section, props } = await openSection()
+  const text = await React.__settle(Section, props)
+  assert.match(text, /structureRatio/, 'the summary ratios are what the page opens on')
+  const charts = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-chart')
+  assert.equal(charts.length, 0, 'the chart belongs to the trend view only')
+})
+
+test('opening the trend view asks for seven days and draws seven columns', async () => {
+  const { React, Section, props, days } = await openSection()
+  await enterTrend(React, Section, props)
+  assert.equal(days.at(-1), 7, 'the trend view opens on a week, not on thirty days')
+  const columns = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col')
+  assert.equal(columns.length, 7)
+})
+
+test('the chart carries its own 7 / 30 switch under the plot', async () => {
+  const { React, Section, props } = await openSection()
+  await enterTrend(React, Section, props)
+  const range = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-range')
+  assert.equal(range.length, 1, 'the trend window lives beside the chart, not in the header')
+  const options = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-range-option')
+  assert.deepEqual(options.map(labelOf), ['7 daysUnit', '30 daysUnit'], 'a single day is not a trend')
+})
+
+test('the header keeps all three windows in both views', async () => {
+  const { React, Section, props } = await openSection()
+  await enterTrend(React, Section, props)
+  const labels = React.__all(Section, props, (element) => element.type === 'button').map(labelOf)
+  assert.deepEqual(labels.slice(0, 4), ['trend', 'today', '7 daysUnit', '30 daysUnit'])
+})
+
+test('the plot has a token axis scaled to the peak day', async () => {
+  const { React, Section, props } = await openSection((payload) => ({ ...report, days: payload.days, series: WEEK }))
+  await enterTrend(React, Section, props)
+  const labels = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-axis-label')
+  assert.equal(labels.length, 5, '100% / 75% / 50% / 25% / 0')
+  assert.equal(labelOf(labels[0]), '8.0M', 'the top line is the peak day')
+  assert.equal(labelOf(labels[2]), '4.0M')
+  assert.equal(labelOf(labels[4]), '0')
+  const lines = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-gridline')
+  assert.equal(lines.length, 5, 'every label owns one gridline')
+  assert.equal(lines[0].props.style.top, '0%')
+  assert.equal(lines[4].props.style.top, '100%')
+})
+
+test('thirty days label every column and show the month where the calendar turns', async () => {
+  const { React, Section, props, days } = await openSection()
+  await enterTrend(React, Section, props)
+  const thirty = React.__all(
+    Section,
+    props,
+    (element) => element.props?.['data-role'] === 'trend-range-option' && labelOf(element) === '30 daysUnit',
+  )[0]
+  assert.ok(thirty, 'the trend view should still offer thirty days')
+  await thirty.props.onClick()
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  assert.equal(days.at(-1), 30)
+  const columns = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col')
+  assert.equal(columns.length, 30)
+  const ticks = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-tick')
+  assert.equal(ticks.length, 30, 'every column keeps its day number: 11/5 alone was clipped to "11"')
+  // 2026-11-14 … 2026-12-13: the month turns once, on 12-01 (index 17).
+  const months = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-month')
+  assert.deepEqual(months.map(labelOf), ['11monthUnit', '12monthUnit'])
+  assert.equal(textOf(ticks[0]), '1411monthUnit', 'the first column starts the window and names its month')
+  assert.equal(textOf(ticks.at(-1)), '13', 'the last column is today, in the same month')
+})
+
+test('bar heights are scaled to the window peak', async () => {
+  const { React, Section, props } = await openSection((payload) => ({ ...report, days: payload.days, series: WEEK }))
+  await enterTrend(React, Section, props)
+  const bars = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-bar')
+  const heightOf = (day) => bars.find((bar) => bar.props['data-day'] === day)?.props.style.height
+  assert.equal(heightOf('2026-12-13'), '100%', 'the peak day fills the chart')
+  assert.equal(heightOf('2026-12-09'), '50%')
+  assert.equal(heightOf('2026-12-08'), '12.5%')
+})
+
+test('each column stacks hit, miss and output in proportion', async () => {
+  const { React, Section, props } = await openSection((payload) => ({ ...report, days: payload.days, series: WEEK }))
+  await enterTrend(React, Section, props)
+  const bar = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-bar').find(
+    (element) => element.props['data-day'] === '2026-12-13',
+  )
+  const legs = bar.props.children
+  assert.deepEqual(legs.map((leg) => leg.props['data-leg']), ['hit', 'miss', 'output'], 'bottom to top')
+  const heights = legs.map((leg) => Number.parseFloat(leg.props.style.height))
+  assert.ok(Math.abs(heights[0] - 94) < 1e-6, `hit leg was ${heights[0]}`)
+  assert.ok(Math.abs(heights[1] - 5) < 1e-6, `miss leg was ${heights[1]}`)
+  assert.ok(Math.abs(heights[2] - 1) < 1e-6, `output leg was ${heights[2]}`)
+})
+
+test('a quiet day keeps its track but draws no bar', async () => {
+  const { React, Section, props } = await openSection((payload) => ({ ...report, days: payload.days, series: WEEK }))
+  await enterTrend(React, Section, props)
+  const quiet = React.__all(
+    Section,
+    props,
+    (element) => element.props?.['data-role'] === 'trend-col' && element.props['data-day'] === '2026-12-07',
+  )[0]
+  assert.ok(quiet, 'the quiet day keeps its column')
+  const bars = quiet.props.children.filter((child) => child && child.props?.['data-role'] === 'trend-bar')
+  assert.equal(bars.length, 0, 'no tokens, no bar')
+})
+
+test('every column explains itself on hover', async () => {
+  const { React, Section, props } = await openSection((payload) => ({ ...report, days: payload.days, series: WEEK }))
+  await enterTrend(React, Section, props)
+  const column = React.__all(
+    Section,
+    props,
+    (element) => element.props?.['data-role'] === 'trend-col' && element.props['data-day'] === '2026-12-13',
+  )[0]
+  assert.match(column.props.title, /12\/13/, 'the date')
+  assert.match(column.props.title, /8\.0M/, 'the day total')
+  assert.match(column.props.title, /94\.0%/, 'the three-way makeup')
+})
+
+test('the trend view remembers its own window without disturbing the summary one', async () => {
+  const stored = new Map()
+  globalThis.localStorage = {
+    getItem: (name) => stored.get(name) ?? null,
+    setItem: (name, value) => stored.set(name, String(value)),
+    removeItem: (name) => stored.delete(name),
+  }
+  try {
+    const { React, Section, props } = await openSection()
+    await enterTrend(React, Section, props)
+    const thirty = React.__all(
+      Section,
+      props,
+      (element) => element.props?.['data-role'] === 'trend-range-option' && labelOf(element) === '30 daysUnit',
+    )[0]
+    await thirty.props.onClick()
+    await React.__pass(Section, props)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    assert.equal(stored.get('dsh-mycost:trend-window'), '30')
+    assert.equal(stored.get('dsh-mycost:window'), undefined, 'the summary window must stay untouched')
+  } finally {
+    delete globalThis.localStorage
+  }
+})
+
+test('an empty window says so instead of drawing empty columns', async () => {
+  const { React, Section, props } = await openSection((payload) => ({
+    ...report,
+    days: payload.days,
+    count: 0,
+    series: [],
+  }))
+  await React.__settle(Section, props)
+  const toggle = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-toggle')[0]
+  await toggle.props.onClick()
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const text = React.__render(await React.__pass(Section, props))
+  assert.match(text, /empty/)
+  assert.equal(React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col').length, 0)
+})
+
+test('switching into the trend view never flashes the other window’s columns', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+
+  let calls = 0
+  let release = null
+  const rpc = {
+    call: (channel, endpoint, payload) => {
+      if (endpoint !== 'report') return Promise.resolve({ ok: true, value: {} })
+      calls += 1
+      const value = { ...report, days: payload.days, series: seriesFor(payload.days) }
+      // The first read (the summary's 30 days) resolves; the trend's 7 days hangs,
+      // which is exactly the moment the old payload used to be drawn.
+      if (calls === 1) return Promise.resolve({ ok: true, value })
+      return new Promise((resolve) => {
+        release = () => resolve({ ok: true, value })
+      })
+    },
+  }
+  const props = { rpc, t: (name) => name }
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  const toggle = React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-toggle')[0]
+  await toggle.props.onClick()
+  const tree = await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  assert.equal(
+    React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col').length,
+    0,
+    'the 30-day payload must never be drawn as the 7-day trend',
+  )
+  assert.match(React.__render(tree), /loading/)
+  release?.()
+})
+
+test('the summary keeps its last numbers up while another window loads', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+
+  let calls = 0
+  let release = null
+  const rpc = {
+    call: (channel, endpoint, payload) => {
+      if (endpoint !== 'report') return Promise.resolve({ ok: true, value: {} })
+      calls += 1
+      if (calls === 1) return Promise.resolve({ ok: true, value: { ...report, days: payload.days } })
+      return new Promise((resolve) => {
+        release = () => resolve({ ok: true, value: { ...report, days: payload.days } })
+      })
+    },
+  }
+  const props = { rpc, t: (name) => name }
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  const today = React.__all(Section, props, (element) => element.type === 'button' && labelOf(element) === 'today')[0]
+  await today.props.onClick()
+  const tree = await React.__pass(Section, props)
+  const text = React.__render(tree)
+  assert.match(text, /686\.8M/, 'the old numbers stay readable during the swap')
+  assert.doesNotMatch(text, /loading/, 'no loading line in the summary: same page, same shape')
+  release?.()
+})
+
+test('a slow earlier read cannot land after a newer one', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+
+  let calls = 0
+  let releaseFirst = null
+  const rpc = {
+    call: (channel, endpoint, payload) => {
+      if (endpoint !== 'report') return Promise.resolve({ ok: true, value: {} })
+      calls += 1
+      if (calls === 1) {
+        // The 30-day read stalls; it is released only after the 7-day one landed.
+        return new Promise((resolve) => {
+          releaseFirst = () => resolve({ ok: true, value: { ...report, days: 30, count: 30 } })
+        })
+      }
+      return Promise.resolve({ ok: true, value: { ...report, days: payload.days, count: 7 } })
+    },
+  }
+  const props = { rpc, t: (name) => name }
+  await React.__pass(Section, props)
+
+  const seven = React.__all(Section, props, (element) => element.type === 'button' && labelOf(element) === '7 daysUnit')[0]
+  await seven.props.onClick()
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  releaseFirst()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  const text = React.__render(await React.__pass(Section, props))
+  assert.match(text, /7 calls/, 'the newer window wins')
+  assert.doesNotMatch(text, /30 calls/, 'the stale answer is dropped, not drawn')
 })
