@@ -99,19 +99,13 @@ export function apply(ctx, config = {}) {
  * RPC transport for the client half: POST `<CHANNEL>/<endpoint>` carrying
  * `{type:'client-request', method, payload}`, answered with
  * `{type:'server-response', rpcId, result}`.
+ *
+ * No admission check: this is a webServer route on the loopback deployment, and
+ * the host exposes no request-rejection face for out-of-tree routes. rc.1's
+ * equivalent (a peer admission call on the connection service) is not wired
+ * here — adding it would change what the panel requires to answer.
  */
-async function serveRpc(req, res, admit, handle) {
-  let rejection
-  try {
-    rejection = admit(req)
-  } catch {
-    rejection = 500
-  }
-  if (rejection !== undefined) {
-    res.writeHead(rejection)
-    res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-    return
-  }
+async function serveRpc(req, res, handle) {
   const url = new URL(req.url ?? '/', 'http://x')
   const endpoint = url.pathname.startsWith(`${CHANNEL}/`) ? url.pathname.slice(CHANNEL.length + 1) : ''
   if (req.method !== 'POST' || endpoint === '') {
@@ -730,20 +724,17 @@ function mount(ctx, config, mark = () => {}) {
     }
   }
 
-  mark('connection')
+  mark('webServer')
   // The channel is a webServer route of our own, not `connection.register`
   // (there is no such API in this host: the call silently did nothing and every
   // client request came back as HTTP 405). The wire format is the platform's
   // client-request / server-response pair, same as image-lite's transport.
-  ctx.inject(['connection', 'webServer'], (scoped) => {
-    const connection = scoped.get('connection')
+  ctx.inject(['webServer'], (scoped) => {
     const webServer = scoped.get('webServer')
     if (webServer === undefined) {
       warn('my-cost: webServer unavailable; the sidebar tab will show no data')
       return
     }
-    const admit = (request) =>
-      typeof connection?.requestRejection === 'function' ? connection.requestRejection(request) : undefined
 
     const handle = async (endpoint, payload) => {
       // The wire envelope is `{ok, value}` / `{ok:false, error}`; the transport
@@ -768,7 +759,7 @@ function mount(ctx, config, mark = () => {}) {
         webServer.register({
           kind: 'prefix',
           path: CHANNEL,
-          handler: (req, res) => serveRpc(req, res, admit, handle),
+          handler: (req, res) => serveRpc(req, res, handle),
         }),
       'my-cost: rpc route',
     )

@@ -95,7 +95,6 @@ function fakeContext({ sessions = [], cold = [], projections: projectionsOf, cac
         }
       }
       if (key === 'sessionQuery') return { listSessions: async () => cold.map((header) => ({ header })) }
-      if (key === 'connection') return { requestRejection: () => undefined }
       if (key === 'webServer') {
         return {
           register(route) {
