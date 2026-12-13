@@ -187,8 +187,6 @@ function mount(ctx, config, mark = () => {}) {
   let projections
   /** Cold-session enumerator (`sessionQuery.listSessions()`). */
   let coldQuery
-  /** Cached projections for sessions that are not live. */
-  let projectionCache
   let droppedForMissingRoute = 0
 
   const cutoff = () => cutoffDay(Date.now(), retentionDays, timeZone)
@@ -225,6 +223,26 @@ function mount(ctx, config, mark = () => {}) {
   }
 
   /**
+   * Cached projection values for a session this process has not opened.
+   *
+   * The zero-I/O read lives on the projection registry:
+   * `getProjectionsFromCache(header, keys)` serves the last durable checkpoint's
+   * rows as wire views, or `undefined` when the header's lifecycle claims no
+   * usable record. The cache service behind that read keeps only the raw rows,
+   * which carry no view, so it is not a substitute. An absent block means "skip
+   * this session", never "it spent zero".
+   */
+  function cachedValues(header) {
+    if (typeof projections?.getProjectionsFromCache !== 'function') return undefined
+    try {
+      return projections.getProjectionsFromCache(header, PROJECTION_KEYS)?.values
+    } catch (error) {
+      warn(`my-cost: cached projections unavailable for ${header.id}: ${error?.message ?? error}`)
+      return undefined
+    }
+  }
+
+  /**
    * Rebuild history from the sessions the harness already has on disk.
    *
    * Session summaries carry their cached `tokenUsage` and `modelSelection`
@@ -239,11 +257,10 @@ function mount(ctx, config, mark = () => {}) {
     //    `sessionController` (the cold-safe list) is a namespaced service a root
     //    plugin cannot reach — that is why the first imports brought in one row.
     //  * `sessionQuery.listSessions()` enumerates every persisted session, and
-    //    `sessionProjectionCache.cachedSnapshot(header)` returns the cached
+    //    `sessionProjections.getProjectionsFromCache(header)` returns the cached
     //    projection values for the ones that are not live.
     const store_ = sessions ?? ctx.get?.('sessions')
     const query = coldQuery
-    const cache = projectionCache
     if (typeof store_?.list !== 'function' && typeof query?.listSessions !== 'function') {
       warn('my-cost: no session source is available; history will start at this boot')
       return { imported: 0, skipped: 0, unavailable: true }
@@ -268,12 +285,9 @@ function mount(ctx, config, mark = () => {}) {
         for (const record of (await query.listSessions()) ?? []) {
           const header = record?.header ?? record
           if (!header?.id) continue
-          let values
-          try {
-            values = cache?.cachedSnapshot?.(header)?.values
-          } catch (error) {
-            warn(`my-cost: cached projections unavailable for ${header.id}: ${error?.message ?? error}`)
-          }
+          // `values` is empty when the checkpoint row is missing or its identity
+          // no longer matches, so an absent projection is a skip, not an error.
+          const values = cachedValues(header)
           candidates.push({ kind: 'cold', session: header, values, stamped: undefined })
         }
       } catch (error) {
@@ -654,16 +668,6 @@ function mount(ctx, config, mark = () => {}) {
     coldQuery = query
     scoped.effect(() => () => {
       if (coldQuery === query) coldQuery = undefined
-    })
-    void ready.then(backfill)
-  })
-
-  ctx.inject(['sessionProjectionCache'], (scoped) => {
-    const cache = scoped.get('sessionProjectionCache')
-    if (typeof cache?.cachedSnapshot !== 'function') return
-    projectionCache = cache
-    scoped.effect(() => () => {
-      if (projectionCache === cache) projectionCache = undefined
     })
     void ready.then(backfill)
   })

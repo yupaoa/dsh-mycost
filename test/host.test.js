@@ -32,7 +32,7 @@ const COLD_CREATED_AT = daysAgo(9)
 const COLD_PROMPT_AT = daysAgo(3)
 
 /** Minimal Cordis-shaped context: records listeners, effects, tools and RPC. */
-function fakeContext({ sessions = [], cold = [], projections: projectionsOf } = {}) {
+function fakeContext({ sessions = [], cold = [], projections: projectionsOf, cached: cachedOf } = {}) {
   const listeners = new Map()
   const tools = []
   const effects = []
@@ -82,10 +82,19 @@ function fakeContext({ sessions = [], cold = [], projections: projectionsOf } = 
             }
             return { asOfSeq: 0, values }
           }),
+          // The zero-I/O read: `undefined` when no checkpoint row is usable for
+          // the header's lifecycle, otherwise a block of wire views.
+          getProjectionsFromCache: cachedOf ?? ((header, keys) => {
+            if (header?.values === undefined) return undefined
+            const values = {}
+            for (const name of keys ?? Object.keys(header.values)) {
+              if (header.values[name] !== undefined) values[name] = header.values[name]
+            }
+            return { asOfSeq: 0, values }
+          }),
         }
       }
       if (key === 'sessionQuery') return { listSessions: async () => cold.map((header) => ({ header })) }
-      if (key === 'sessionProjectionCache') return { cachedSnapshot: (header) => ({ values: header?.values ?? {} }) }
       if (key === 'connection') return { requestRejection: () => undefined }
       if (key === 'webServer') {
         return {
@@ -185,7 +194,7 @@ test('an unknown RPC endpoint fails loudly', async () => {
  * One `sessions.list()` entry as the harness builds it.
  *
  * The host hands back session objects; cached projections are read through
- * `sessionProjections.snapshot(session, keys)` (client views). `tokenUsage`
+ * `sessionProjections.getProjections(session, keys)` (client views). `tokenUsage`
  * nests its four counters under `totals` in host state — the stub's view is
  * that slice, exactly as the host projects it; `modelSelection` carries
  * `lastUsed`.
@@ -263,7 +272,7 @@ test('backfill skips sessions without usage or without a last-used model', async
 
 /**
  * One persisted-but-not-opened session: `sessionQuery.listSessions()` returns
- * the header, `sessionProjectionCache.cachedSnapshot(header)` the cached
+ * the header, `sessionProjections.getProjectionsFromCache(header)` the cached
  * projection values (already unwrapped).
  */
 const coldHeader = (id, over = {}) => ({
@@ -303,6 +312,58 @@ test('a cold session without cached projections is skipped, not counted as zero'
   const report = await harness.rpc('report', {})
   assert.equal(report.count, 1)
   assert.equal(report.byModel[0].model, 'mimo-v2.6-flash')
+})
+
+test('a cold session whose checkpoint row no longer matches is skipped', async () => {
+  // `getProjectionsFromCache` answers `undefined` when the record is missing or
+  // its lifecycle identity differs, which is a skip — the healthy neighbour must
+  // still land, so this cannot pass by having nothing work at all.
+  const harness = await boot({
+    sessions: [],
+    cold: [coldHeader('s-no-row', { values: undefined }), coldHeader('s-ok')],
+  })
+  const result = await harness.rpc('backfill', {})
+  assert.equal(result.imported, 1)
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 1)
+  assert.equal(report.byModel[0].model, 'mimo-v2.6-flash')
+})
+
+test('a cold cache block without tokenUsage is not counted as zero', async () => {
+  const harness = await boot({
+    sessions: [],
+    cold: [
+      coldHeader('s-partial', {
+        values: {
+          modelSelection: { lastUsed: { provider: 'xiaomi', model: 'mimo-v2.6-flash' } },
+          sessionListMetadata: { blank: false, lastPromptAt: COLD_PROMPT_AT },
+        },
+      }),
+      coldHeader('s-ok'),
+    ],
+  })
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 1, 'only the session with usage is imported')
+  assert.equal(report.totals.cacheRead, 18_000)
+})
+
+test('a throwing cached read skips that session instead of failing the scan', async () => {
+  const harness = await boot({
+    sessions: [],
+    cold: [coldHeader('s-boom'), coldHeader('s-ok')],
+    cached: (header, keys) => {
+      if (header.id === 's-boom') throw new Error('cache table is not initialized')
+      const values = {}
+      for (const name of keys ?? Object.keys(header.values)) {
+        if (header.values[name] !== undefined) values[name] = header.values[name]
+      }
+      return { asOfSeq: 0, values }
+    },
+  })
+  const result = await harness.rpc('backfill', {})
+  assert.equal(result.imported, 1)
+  assert.equal((await harness.rpc('report', {})).count, 1)
 })
 
 test('a session that is both live and cached is imported once', async () => {
