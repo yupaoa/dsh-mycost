@@ -53,9 +53,11 @@ Numbers only, no money.
   the 30-day view prints the day number under every bar and the month only where the
   calendar turns (plus the first bar).
 - 🛠️ **`usage_report` tool**: lets the model answer "how many tokens did I use",
-  optionally filtered by days and model.
-- 🔒 **Read-only towards model state**: declares no tools, skills or model selection;
-  it only reads usage projections.
+  optionally filtered by days and model. The plugin page has a switch that saves on click;
+  turn it off to hide the tool from the model while the usage panel keeps working. On by default.
+- 🔒 **Read-only towards model state**: sets no model selection and declares no skills;
+  it only reads usage projections. Its only model-facing surface is the switchable
+  `usage_report` tool.
 
 ### What it deliberately does not do
 
@@ -192,6 +194,7 @@ Version history lives in [Releases](https://github.com/yupaoa/dsh-mycost/release
 |---|---|---|
 | `retentionDays` | `30` | Days kept, 1–365. Older rows are pruned |
 | `timeZone` | `Asia/Shanghai` | Time zone used to define "today" and day boundaries |
+| `usageReportToolEnabled` | `true` | Whether the `usage_report` tool is offered to the model; toggle it on the plugin page |
 
 ## Known limits
 

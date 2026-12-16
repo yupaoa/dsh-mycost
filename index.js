@@ -20,6 +20,7 @@ export const inject = ['tools']
 export const Config = z.object({
   retentionDays: z.number().min(1).max(365).default(30),
   timeZone: z.string().default('Asia/Shanghai'),
+  usageReportToolEnabled: z.boolean().default(true).volatile(),
 })
 
 export const CHANNEL = '/my-cost'
@@ -160,6 +161,13 @@ function mount(ctx, config, mark = () => {}) {
   }
   const retentionDays = config.retentionDays ?? 30
   const timeZone = config.timeZone ?? 'Asia/Shanghai'
+  /** Volatile config fields arrive as references; tests may pass a plain boolean. */
+  const usageReportToolEnabled = () => {
+    const value = config.usageReportToolEnabled
+    return value !== null && typeof value === 'object' && typeof value.get === 'function'
+      ? value.get() !== false
+      : value !== false
+  }
   const baseDir = process.env.DSH_HOME || join(homedir(), '.dsh')
   const file = join(baseDir, 'my-cost', 'usage.v1.jsonl')
   const warn = (message) => {
@@ -803,48 +811,76 @@ function mount(ctx, config, mark = () => {}) {
   // Registration is contained: a rejected definition must not abort the boot,
   // because the sidebar tab and the RPC channel do not depend on the tool.
   mark('tool')
-  try {
-    ctx.tools.register({
-    name: 'usage_report',
-    description:
-      'Report this machine token usage for the last N days, split by model and provider, with cache hit rate. Use when the user asks how many tokens were used or how much a model cost in tokens.',
-    parameters: {
-      type: 'object',
-      properties: {
-        days: { type: 'integer', minimum: 1, maximum: 365, description: 'Window in days, 1-365. Defaults to the configured retention.' },
-        model: { type: 'string', description: 'Optional: only this model id.' },
-      },
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'string' },
-      render: (_args, value) => [{ type: 'text', text: value }],
-    },
-    async execute(args) {
-      const data = await report(args.days)
-      const lines = [`Token 用量（最近 ${data.days} 天，时区 ${data.timeZone}）`, '']
-      const m = data.metrics
-      lines.push(
-        `总计 ${formatTokens(m.total)}：未命中输入 ${formatTokens(data.totals.uncachedInput)} / 缓存读 ${formatTokens(data.totals.cacheRead)} / 缓存写 ${formatTokens(data.totals.cacheWrite)} / 输出 ${formatTokens(data.totals.output)}`,
-        `缓存命中率 ${m.hitRate === null ? '—' : `${(m.hitRate * 100).toFixed(1)}%`}，输出占比 ${(m.outputShare * 100).toFixed(1)}%，输入:输出 ${m.inputOutputRatio === 0 ? '—' : m.inputOutputRatio.toFixed(1)}:1`,
-        `调用 ${data.count} 次，覆盖 ${data.byModel.length} 个模型 / ${data.byProvider.length} 个提供商`,
-      )
-      const models = args.model ? data.byModel.filter((row) => row.model === args.model) : data.byModel
-      if (models.length > 0) {
-        lines.push('', '按模型：')
-        for (const row of models.slice(0, 15)) {
-          lines.push(
-            `- ${row.provider}/${row.model}  ${formatTokens(row.metrics.total)}  (未命中 ${formatTokens(row.totals.uncachedInput)}，缓存读 ${formatTokens(row.totals.cacheRead)}，输出 ${formatTokens(row.totals.output)}，命中率 ${row.metrics.hitRate === null ? '—' : `${(row.metrics.hitRate * 100).toFixed(1)}%`})`,
-          )
-        }
+  let disposeUsageTool
+  const syncUsageTool = () => {
+    if (usageReportToolEnabled()) {
+      if (disposeUsageTool) return
+      try {
+        disposeUsageTool = ctx.tools.register({
+          name: 'usage_report',
+          description:
+            'Report this machine token usage for the last N days, split by model and provider, with cache hit rate. Use when the user asks how many tokens were used or how much a model cost in tokens.',
+          parameters: {
+            type: 'object',
+            properties: {
+              days: { type: 'integer', minimum: 1, maximum: 365, description: 'Window in days, 1-365. Defaults to the configured retention.' },
+              model: { type: 'string', description: 'Optional: only this model id.' },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: value }],
+          },
+          async execute(args) {
+            const data = await report(args.days)
+            const lines = [`Token 用量（最近 ${data.days} 天，时区 ${data.timeZone}）`, '']
+            const m = data.metrics
+            lines.push(
+              `总计 ${formatTokens(m.total)}：未命中输入 ${formatTokens(data.totals.uncachedInput)} / 缓存读 ${formatTokens(data.totals.cacheRead)} / 缓存写 ${formatTokens(data.totals.cacheWrite)} / 输出 ${formatTokens(data.totals.output)}`,
+              `缓存命中率 ${m.hitRate === null ? '—' : `${(m.hitRate * 100).toFixed(1)}%`}，输出占比 ${(m.outputShare * 100).toFixed(1)}%，输入:输出 ${m.inputOutputRatio === 0 ? '—' : m.inputOutputRatio.toFixed(1)}:1`,
+              `调用 ${data.count} 次，覆盖 ${data.byModel.length} 个模型 / ${data.byProvider.length} 个提供商`,
+            )
+            const models = args.model ? data.byModel.filter((row) => row.model === args.model) : data.byModel
+            if (models.length > 0) {
+              lines.push('', '按模型：')
+              for (const row of models.slice(0, 15)) {
+                lines.push(
+                  `- ${row.provider}/${row.model}  ${formatTokens(row.metrics.total)}  (未命中 ${formatTokens(row.totals.uncachedInput)}，缓存读 ${formatTokens(row.totals.cacheRead)}，输出 ${formatTokens(row.totals.output)}，命中率 ${row.metrics.hitRate === null ? '—' : `${(row.metrics.hitRate * 100).toFixed(1)}%`})`,
+                )
+              }
+            }
+            if (data.droppedForMissingRoute > 0) {
+              lines.push('', `注：${data.droppedForMissingRoute} 次调用因未记录到 provider/model 未计入。`)
+            }
+            return lines.join('\n')
+          },
+        })
+      } catch (error) {
+        recordBootFailure('tools.register', error)
       }
-      if (data.droppedForMissingRoute > 0) {
-        lines.push('', `注：${data.droppedForMissingRoute} 次调用因未记录到 provider/model 未计入。`)
+    } else if (disposeUsageTool) {
+      try {
+        disposeUsageTool()
+      } catch (error) {
+        recordBootFailure('tools.unregister', error)
+      } finally {
+        disposeUsageTool = undefined
       }
-      return lines.join('\n')
-    },
-    })
-  } catch (error) {
-    recordBootFailure('tools.register', error)
+    }
   }
+  syncUsageTool()
+  try {
+    ctx.on('loader/volatile-update', () => syncUsageTool())
+  } catch (error) {
+    recordBootFailure('tools.subscribe', error)
+  }
+  try {
+    ctx.effect(() => () => {
+      try {
+        disposeUsageTool?.()
+      } catch {}
+      disposeUsageTool = undefined
+    }, 'my-cost: usage_report tool')
+  } catch {}
 }

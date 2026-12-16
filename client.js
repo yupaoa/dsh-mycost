@@ -1174,6 +1174,106 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---------------------------------------------------------- plugins card
+
+    /** Guard against runtimes without the configuration forms service. */
+    function formScope(form) {
+      if (!form || typeof form.getSnapshot !== 'function' || typeof form.mutate !== 'function') {
+        return {
+          getSnapshot: () => ({ status: 'unavailable', value: undefined, writable: false, revision: undefined }),
+          subscribe: () => () => {},
+          mutate: () => Promise.resolve(false),
+        }
+      }
+      return form
+    }
+
+    function useSnapshot(scope) {
+      const [snap, setSnap] = React.useState(() => scope.getSnapshot())
+      React.useEffect(() => {
+        setSnap(scope.getSnapshot())
+        return scope.subscribe(() => setSnap(scope.getSnapshot()))
+      }, [scope])
+      return snap
+    }
+
+    /**
+     * The plugin page card: one switch for the `usage_report` tool. The switch
+     * writes the entry's volatile `usageReportToolEnabled` field directly; the
+     * host sees `loader/volatile-update` and registers or drops the tool live.
+     */
+    function PluginsCard(props) {
+      const t = props.t ?? ((key) => LOCALE.zh[key] ?? key)
+      const scope = props.configForm
+      const snap = useSnapshot(scope)
+      const [saving, setSaving] = React.useState(false)
+      const [error, setError] = React.useState('')
+      if (props.view === 'summary') return null
+      const enabled = snap.value?.usageReportToolEnabled !== false
+      const disabled = snap.status !== 'ready' || snap.writable === false || saving
+      const toggle = () => {
+        if (disabled) return
+        setError('')
+        setSaving(true)
+        Promise.resolve(scope.mutate([{ op: 'set', path: ['usageReportToolEnabled'], value: !enabled }]))
+          .then((ok) => {
+            if (ok === false) setError(t('toolSwitchFailed'))
+          })
+          .catch(() => setError(t('toolSwitchFailed')))
+          .finally(() => setSaving(false))
+      }
+      return h(
+        'section',
+        { style: { ...css.card, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+        h(
+          'div',
+          { style: { minWidth: 0 } },
+          h('div', { style: { fontWeight: 600 } }, t('toolSwitch')),
+          h('p', { style: { ...css.muted, margin: '4px 0 0' } }, t('toolSwitchHint')),
+          error ? h('p', { style: { color: 'var(--dsw-alias-state-error, #d9534f)', margin: '4px 0 0' } }, error) : null,
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': enabled,
+            'aria-label': t('toolSwitch'),
+            disabled,
+            onClick: toggle,
+            style: {
+              flexShrink: 0,
+              cursor: disabled ? 'default' : 'pointer',
+              opacity: disabled ? 0.55 : 1,
+              width: '40px',
+              height: '22px',
+              padding: 0,
+              border: 0,
+              borderRadius: '999px',
+              position: 'relative',
+              background: enabled
+                ? 'var(--dsw-alias-state-focus-border, #4c8bf5)'
+                : 'var(--dsw-alias-border-l2, rgba(128,128,128,.5))',
+              transition: 'background 120ms ease',
+            },
+          },
+          h('span', {
+            'aria-hidden': 'true',
+            style: {
+              position: 'absolute',
+              top: '3px',
+              left: enabled ? '21px' : '3px',
+              width: '16px',
+              height: '16px',
+              borderRadius: '50%',
+              background: '#fff',
+              transition: 'left 120ms ease',
+            },
+          }),
+        ),
+      )
+    }
+
     // ---------------------------------------------------------------- locale
 
     const LOCALE = {
@@ -1215,6 +1315,9 @@ window.__ModuleLoader__.load({
         trendAverage: '日均',
         trendActive: '有记录',
         monthUnit: '月',
+        toolSwitch: '向大模型提供 usage_report 工具',
+        toolSwitchHint: '关闭后模型看不到 usage_report 工具；用量统计面板照常工作。',
+        toolSwitchFailed: '保存失败，请重试。',
       },
       en: {
         title: 'Token usage',
@@ -1254,6 +1357,9 @@ window.__ModuleLoader__.load({
         trendAverage: 'daily avg',
         trendActive: 'days with usage',
         monthUnit: '',
+        toolSwitch: 'Offer the usage_report tool to the model',
+        toolSwitchHint: 'When off, the model no longer sees usage_report; the usage panel keeps working.',
+        toolSwitchFailed: 'Could not save the setting. Try again.',
       },
     }
 
@@ -1323,9 +1429,8 @@ window.__ModuleLoader__.load({
         return () => {}
       })
 
-      // The sidebar tab, its pane body and the plugins-page card were removed on
-      // request: the only UI surface is Settings → Token 用量. The RPC channel
-      // and the tool are untouched.
+      // The settings section is the stats surface; the plugins-page card below
+      // owns the switch for the usage_report tool.
 
       // Same contract persona-switcher uses: `settings.section` with a stable
       // id, an ordering hint and a label callback; the section body gets its
@@ -1358,6 +1463,24 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // The plugins-page card: one switch for whether the model sees the
+      // usage_report tool. `configForms` is keyed by the loader entry id
+      // (`my-cost`), the slot itself by the bundle's package name.
+      const configForm = formScope(service('configForms')?.get?.('my-cost'))
+      softly('plugins card', () =>
+        ctx.slots.inject('plugins.bundle.config', () =>
+          ctx.slots.register(
+            {
+              name: 'plugins.bundle.config',
+              key: 'dsh-mycost',
+              locale: LOCALE_NS,
+              inject: () => ({ t, configForm }),
+            },
+            boundary('usage_report 工具开关', PluginsCard),
+          ),
+        ),
+      )
+
       try {
         ctx.effect(
           () => () => {
@@ -1375,7 +1498,7 @@ window.__ModuleLoader__.load({
     exports.apply = apply
     // Declared services keep the loader from activating us before the sidebar
     // and locale registries exist (image-lite declares the same names).
-    exports.inject = ['slots', 'locale', 'connection']
+    exports.inject = ['slots', 'locale', 'connection', 'configForms']
     exports.lib = { tokens, percent }
     return module.exports
   },

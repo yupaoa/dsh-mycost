@@ -67,6 +67,10 @@ function fakeContext({
     tools: {
       register(definition) {
         tools.push(definition)
+        return () => {
+          const index = tools.indexOf(definition)
+          if (index >= 0) tools.splice(index, 1)
+        }
       },
     },
   }
@@ -132,6 +136,10 @@ function fakeContext({
     emit(event, session = { id: 's1' }) {
       for (const handler of listeners.get('session/event') ?? []) handler(session, event)
     },
+    /** Dispatch any other event name directly. */
+    fire(event, ...args) {
+      for (const handler of listeners.get(event) ?? []) handler(...args)
+    },
     /** Same feed, opposite argument order: the plugin must not depend on it. */
     emitReversed(event, session = { id: 's1' }) {
       for (const handler of listeners.get('session/event') ?? []) handler(event, session)
@@ -172,7 +180,7 @@ async function boot(options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'mycost-home-'))
   process.env.DSH_HOME = home
   const harness = fakeContext(options)
-  apply(harness.ctx, { retentionDays: 30, timeZone: 'Asia/Shanghai' })
+  apply(harness.ctx, { retentionDays: 30, timeZone: 'Asia/Shanghai', ...(options.config ?? {}) })
   const route = harness.routes.at(-1)
   assert.equal(route?.path, '/my-cost')
   assert.equal(route?.kind, 'prefix')
@@ -197,6 +205,8 @@ test('the plugin exports a name and a config schema with defaults', () => {
   const value = Config({})
   assert.equal(value.retentionDays, 30)
   assert.equal(value.timeZone, 'Asia/Shanghai')
+  const toolFlag = value.usageReportToolEnabled
+  assert.equal(toolFlag && typeof toolFlag.get === 'function' ? toolFlag.get() : toolFlag, true)
 })
 
 test('an unknown RPC endpoint fails loudly', async () => {
@@ -659,6 +669,27 @@ test('the usage_report tool renders totals and the per-model breakdown', async (
   assert.match(text, /ecnu-max/)
   assert.match(text, /缓存命中率 90\.0%/)
   assert.match(text, /调用 1 次/)
+})
+
+test('usage_report is not registered when the plugin switch is off, while the RPC still works', async () => {
+  const harness = await boot({ sessions: [listed('s1')], config: { usageReportToolEnabled: false } })
+  assert.equal(harness.tools.some((item) => item.name === 'usage_report'), false)
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 0, 'the stats channel does not depend on the tool')
+})
+
+test('the tool switch reacts to a volatile config update without a restart', async () => {
+  const ref = { value: true, get() { return this.value } }
+  const harness = await boot({ config: { usageReportToolEnabled: ref } })
+  assert.ok(harness.tools.some((item) => item.name === 'usage_report'))
+
+  ref.value = false
+  harness.fire('loader/volatile-update', ['usageReportToolEnabled'])
+  assert.equal(harness.tools.some((item) => item.name === 'usage_report'), false)
+
+  ref.value = true
+  harness.fire('loader/volatile-update', ['usageReportToolEnabled'])
+  assert.ok(harness.tools.some((item) => item.name === 'usage_report'))
 })
 
 test('a session resumed after its history expired counts only the new tokens', async () => {

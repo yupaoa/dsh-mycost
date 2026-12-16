@@ -128,13 +128,30 @@ async function loadClient() {
   return { module, React }
 }
 
-function fakeCtx() {
+function fakeCtx(options = {}) {
   const tabs = []
   const slots = []
   const locale = []
   const cleanups = []
+  const configEntries = []
+  const configForm = options.configForm ?? {
+    getSnapshot: () => ({ status: 'ready', value: { usageReportToolEnabled: true }, writable: true, revision: 1 }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
   const ctx = {
-    get: (key) => (key === 'locale' ? { register: (...args) => locale.push(args) } : undefined),
+    get: (key) => {
+      if (key === 'locale') return { register: (...args) => locale.push(args) }
+      if (key === 'configForms') {
+        return {
+          get: (id) => {
+            configEntries.push(id)
+            return configForm
+          },
+        }
+      }
+      return undefined
+    },
     sidebarRightTabs: { register: (definition) => (tabs.push(definition), () => {}) },
     slots: {
       inject: (_name, callback) => (cleanups.push(callback), callback()),
@@ -146,7 +163,7 @@ function fakeCtx() {
       return () => {}
     },
   }
-  return { ctx, tabs, slots, locale, cleanups }
+  return { ctx, tabs, slots, locale, cleanups, configEntries, configForm }
 }
 
 /** One day of the trend series; `total` 0 is a day that spent nothing. */
@@ -226,7 +243,7 @@ test('the client module loads through the harness module loader', async () => {
   assert.equal(typeof module.apply, 'function')
 })
 
-test('the only UI surface is the settings section', async () => {
+test('the settings section and the plugins-page tool switch are registered', async () => {
   const { module } = await loadClient()
   const harness = fakeCtx()
   module.apply(harness.ctx)
@@ -238,9 +255,39 @@ test('the only UI surface is the settings section', async () => {
   assert.equal(typeof section.spec.label(), 'string')
   assert.equal(typeof section.component, 'function')
   const card = harness.slots.find((item) => item.spec.name === 'plugins.bundle.config')
-  assert.equal(card, undefined, 'the plugins-page card was removed on request')
+  assert.ok(card, 'the plugins-page card should be registered')
+  assert.equal(card.spec.key, 'dsh-mycost')
+  assert.equal(card.spec.locale, 'mycost')
+  assert.deepEqual(harness.configEntries, ['my-cost'])
 
   for (const dispose of harness.cleanups) dispose?.()
+})
+
+test('the plugins-page switch writes usageReportToolEnabled', async () => {
+  const { module, React } = await loadClient()
+  const calls = []
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: { usageReportToolEnabled: true }, writable: true, revision: 1 }),
+    subscribe: () => () => {},
+    mutate: async (ops) => {
+      calls.push(ops)
+      return true
+    },
+  }
+  const harness = fakeCtx({ configForm: scope })
+  module.apply(harness.ctx)
+  const card = harness.slots.find((item) => item.spec.name === 'plugins.bundle.config')
+  const props = { view: 'page', t: (key) => key, configForm: scope }
+
+  const text = await React.__settle(card.component, props)
+  assert.match(text, /toolSwitch/)
+  const switchButton = React.__find(card.component, props, (element) => element.props?.role === 'switch')
+  assert.ok(switchButton, 'the card should render a switch')
+  assert.equal(switchButton.props['aria-checked'], true)
+
+  await switchButton.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(calls, [[{ op: 'set', path: ['usageReportToolEnabled'], value: false }]])
 })
 
 test('a report payload reaches the screen', async () => {
