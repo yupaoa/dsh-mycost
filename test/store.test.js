@@ -78,9 +78,11 @@ test('prune drops older days, keeps the cutoff day, and compacts the file', asyn
 
   const text = await readFile(file, 'utf8')
   const lines = text.split('\n').filter(Boolean)
-  assert.equal(lines.length, 2, 'the file should be rewritten, not appended to')
-  assert.deepEqual((await createStore({ file }).load()).map((r) => r.id), ['edge', 'new'])
-  assert.equal(store.size, 2)
+  const kept = await createStore({ file }).load()
+  assert.equal(lines.length, 3, 'the file is rewritten: the expired row becomes one compact ledger row')
+  assert.deepEqual(kept.filter((r) => r.src !== 'pruned').map((r) => r.id), ['edge', 'new'])
+  assert.equal(kept.find((r) => r.src === 'pruned')?.day, '2026-10-01')
+  assert.equal(store.size, 3)
 })
 
 test('prune keeps an expired backfill row, because it is the delta baseline', async () => {
@@ -93,8 +95,10 @@ test('prune keeps an expired backfill row, because it is the delta baseline', as
 
   await store.prune('2026-10-05')
 
-  const ids = (await createStore({ file }).load()).map((r) => r.id)
-  assert.deepEqual(ids, ['base', 'keep'], 'the baseline must survive while the expired delta goes')
+  const rows = await createStore({ file }).load()
+  const reportable = rows.filter((r) => r.src !== 'pruned')
+  assert.deepEqual(reportable.map((r) => r.id), ['base', 'keep'], 'the baseline must survive while the expired delta stops being reported')
+  assert.equal(rows.length, 3, 'the expired delta survives only as the uncounted pruned ledger')
 })
 
 test('prune writes nothing when there is nothing to drop', async () => {
@@ -116,6 +120,47 @@ test('prune keeps a seeded baseline, which is an inherited fork ledger', async (
 
   await store.prune('2026-10-05')
 
-  const ids = (await createStore({ file }).load()).map((r) => r.id)
-  assert.deepEqual(ids, ['seed'], 'the inherited baseline must outlive its day')
+  const rows = await createStore({ file }).load()
+  assert.deepEqual(rows.filter((r) => r.src !== 'pruned').map((r) => r.id), ['seed'], 'the inherited baseline must outlive its day')
+})
+
+test('prune folds expired live rows into a pruned ledger baseline and accumulates on later passes', async () => {
+  const file = await tmpFile()
+  const store = createStore({ file })
+  await store.load()
+  await store.upsert(row('base', { day: '2026-09-01', src: 'backfill', sessionId: 's', uncachedInput: 100, cacheRead: 0, output: 0 }))
+  await store.upsert(row('stale-1', { day: '2026-09-01', src: 'live', sessionId: 's', uncachedInput: 10, cacheRead: 1, output: 2 }))
+  await store.upsert(row('keep', { day: '2026-10-20', src: 'live', sessionId: 's', uncachedInput: 5, cacheRead: 0, output: 0 }))
+  const sum = (rows) => rows.reduce((total, r) => total + r.uncachedInput + r.cacheRead + r.output, 0)
+  const before = sum(await store.load())
+
+  await store.prune('2026-10-05')
+  let rows = await createStore({ file }).load()
+  assert.equal(sum(rows), before, 'the per-session ledger total must survive pruning')
+  assert.equal(rows.some((r) => r.id === 'stale-1'), false)
+  let ledger = rows.find((r) => r.src === 'pruned')
+  assert.ok(ledger, 'the expired amount must be kept as an uncounted baseline')
+  assert.equal(ledger.uncachedInput, 10)
+  assert.equal(ledger.cacheRead, 1)
+  assert.equal(ledger.output, 2)
+
+  await store.upsert(row('stale-2', { day: '2026-10-01', src: 'live', sessionId: 's', uncachedInput: 4, cacheRead: 0, output: 0 }))
+  await store.prune('2026-10-05')
+  rows = await createStore({ file }).load()
+  ledger = rows.filter((r) => r.src === 'pruned')
+  assert.equal(ledger.length, 1, 'one ledger row per session')
+  assert.equal(ledger[0].uncachedInput, 14)
+  assert.equal(ledger[0].cacheRead, 1)
+  assert.equal(ledger[0].output, 2)
+})
+
+test('prune leaves a row without a session id genuinely dropped', async () => {
+  const file = await tmpFile()
+  const store = createStore({ file })
+  await store.load()
+  await store.upsert(row('orphan', { day: '2026-09-01', src: 'live', sessionId: undefined }))
+  await store.upsert(row('keep', { day: '2026-10-20' }))
+  await store.prune('2026-10-05')
+  const rows = await createStore({ file }).load()
+  assert.deepEqual(rows.map((r) => r.id), ['keep'])
 })

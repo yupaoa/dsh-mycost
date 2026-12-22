@@ -98,32 +98,45 @@ reader that skips a broken line, and an atomic rewrite when pruning.
 
 | Source | `src` | Timestamp | Notes |
 |---|---|---|---|
-| History backfill | `backfill` | Session's last use | Imported **once** per session, with the totals it had at that moment |
+| History backfill | `backfill` | Session's last use | The first import holds the whole session total; a cold session whose ledger is behind gets a delta row under a fresh id |
 | Real-time delta | `live` | The moment of writing | `current projection total − already stored`, delta only |
 
 The delta needs no separate baseline: the rows already on disk *are* the baseline.
 Repeated scans, process restarts and a lost row all heal themselves — the next pass
-recomputes the missing difference and never double counts.
+recomputes the missing difference and never double counts. For a session that has
+already been disposed and is gone from `sessions.list()`, the next backfill (boot or the
+manual "Rescan history") compares its cached cumulative projection with the ledger and
+appends the missed tail as a fresh backfill row.
 
 Two triggers keep it fresh:
 
 - `sessionProjections.onChanged` (when the build provides it) — a projection change
-  marks the state dirty and a write follows after a 700 ms debounce;
+  marks the state dirty and captures that session's usage/route snapshot; a write follows
+  after a 700 ms debounce, and the snapshot is still booked if the session is disposed
+  before the debounce fires;
 - a 20-second poll of `sessions.list()` + `sessionProjections.snapshot(session, ['tokenUsage'])` — no event
   plumbing involved, always effective.
 
 `session/event` is only a trigger now; it never writes rows. The `usage` inside an
 event is a single call's amount, and mixing it with the delta model would double count.
+Live writes, backfill and pruning run through one queue, so two passes cannot read the
+same old ledger and book the same growth twice.
 
 ### The baseline ledger
 
 Backfill rows are the **baseline**, therefore:
 
-1. Each session has exactly one, and it is never pruned even when its day falls outside
-   the retention window — dropping it would erase the baseline and the next delta pass
-   would count the whole session as if it happened today;
+1. `backfill` (first import and tail recovery), `seeded` and `pruned` rows are never pruned,
+   even when their day falls outside the retention window — dropping one would erase the
+   baseline and the next delta pass would count old usage as new. A session's first import
+   has one `${sessionId}:backfill` row; delta rows carry a timestamp and sequence suffix,
+   so repeated scans never overwrite them;
 2. Old sessions that sit outside every window still get a baseline row. Their `day` is
    in the past, so they never appear in "today / 7 days / 30 days".
+3. When `live` rows age out, prune folds their bucket totals into one `src: 'pruned'` ledger
+   row per session. It is **never reported**, never pruned, and exists only so the stored
+   total does not shrink with the retention window — otherwise a session resumed much later
+   would book its already-counted history all over again.
 
 ### Baseline of a forked session
 
@@ -132,6 +145,8 @@ A session forked from another one (DSH marks it `isSeeded: true` with a `parentS
 `src: 'seeded'` baseline row is written first (the parent's already-stored amount, capped
 by what the child holds), and only what comes after belongs to the fork. `seeded` rows
 are **never aggregated** — they are a baseline — and, like backfill rows, they are never pruned.
+The fork's own deltas (live or recovered by backfill) always get fresh ids, so re-scanning
+never replaces an amount that was already booked.
 
 Early versions missed this and counted a fork's whole inherited history again. To repair a
 store written back then:
@@ -211,6 +226,10 @@ Version history lives in [Releases](https://github.com/yupaoa/dsh-mycost/release
 - **Cold sessions need a projection checkpoint**: a session this process never opened and
   that `sessionProjections.getProjectionsFromCache` can serve no record for is skipped
   rather than counted as zero.
+- **Tail recovery needs a readable projection**: if `onChanged` is unavailable, the
+  session is disposed before the 20-second poll, and no cached projection can be read
+  either, the missed tail cannot be known; it is caught up by the delta path once the
+  session is opened again and produces new usage.
 - **The page refreshes every 60 seconds**: a day rollover shows up at most a minute
   late; a failed background tick never replaces the numbers already on screen.
 
@@ -220,7 +239,7 @@ Version history lives in [Releases](https://github.com/yupaoa/dsh-mycost/release
 node --test test/*.test.js
 ```
 
-56 tests covering pure aggregation (`wire.js`), storage (`store.js`), the host half
+113 tests covering pure aggregation (`wire.js`), storage (`store.js`), the host half
 (backfill / delta / RPC / tool) and the client half (settings render, window switching,
 rescan, nav icon replacement). No external services, no network.
 

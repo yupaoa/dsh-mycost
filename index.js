@@ -45,6 +45,34 @@ function splitArgs(first, second) {
   return looksLikeEvent(first) ? { event: first, session: second } : { event: second, session: first }
 }
 
+/**
+ * Per-bucket growth of a session's cumulative projection over its ledger.
+ * Always clamped at zero, and null when nothing moved, so a stale or shrunk
+ * projection can never book a negative or empty row.
+ */
+function growthOf(usage, before) {
+  const delta = {
+    uncachedInput: Math.max(0, (usage.uncachedInputTokens ?? 0) - (before?.uncachedInput ?? 0)),
+    cacheRead: Math.max(0, (usage.cacheReadTokens ?? 0) - (before?.cacheRead ?? 0)),
+    cacheWrite: Math.max(0, (usage.cacheWriteTokens ?? 0) - (before?.cacheWrite ?? 0)),
+    output: Math.max(0, (usage.outputTokens ?? 0) - (before?.output ?? 0)),
+  }
+  return BUCKETS.some((key) => delta[key] > 0) ? delta : null
+}
+
+/** Ledger buckets under the provider-facing names `makeRow` expects. */
+function toUsageFields(delta) {
+  return {
+    inputTokens: delta.uncachedInput,
+    outputTokens: delta.output,
+    cacheReadTokens: delta.cacheRead,
+    cacheWriteTokens: delta.cacheWrite,
+  }
+}
+
+/** Monotonic suffix for ledger rows that must never replace an earlier row. */
+let rowSeq = 0
+
 /** Route for one session, from the newest logged request envelope. */
 function routeOf(event, previous) {
   if (event.type === 'request/context') {
@@ -179,6 +207,26 @@ function mount(ctx, config, mark = () => {}) {
   }
   const store = createStore({ file, onWarn: warn })
 
+  /**
+   * Latest snapshot captured from a projection change, keyed by session id.
+   *
+   * Subagents can finish and be disposed inside the 700 ms debounce window, so
+   * by the time a sync pass runs `sessions.list()` no longer contains them.
+   * The snapshot keeps the usage (and route) of such a session available to
+   * that pass; a session that is still live is always read fresh instead.
+   */
+  const pendingSessions = new Map()
+
+  /** Capture a changed session's current projection views for the next pass. */
+  function rememberSession(session, tokenUsage) {
+    const sessionId = session?.id ?? session?.sessionId
+    if (!sessionId) return
+    const values = snapshotValues(session) ?? {}
+    if (tokenUsage !== undefined) values.tokenUsage = tokenUsage
+    else if (values.tokenUsage === undefined) return
+    pendingSessions.set(sessionId, { session, values })
+  }
+
   /** sessionId → {provider, model}; overwritten whenever the route changes. */
   const routes = new Map()
   /** Sessions observed before any route was logged. */
@@ -193,7 +241,12 @@ function mount(ctx, config, mark = () => {}) {
 
   const cutoff = () => cutoffDay(Date.now(), retentionDays, timeZone)
 
-  async function prune() {
+  /** Serialised against sync and backfill passes; see `exclusive`. */
+  function prune() {
+    return exclusive(pruneNow)
+  }
+
+  async function pruneNow() {
     try {
       await store.load()
       const removed = await store.prune(cutoff())
@@ -264,7 +317,11 @@ function mount(ctx, config, mark = () => {}) {
    * session, not per call: a session that switched models lands entirely on its
    * last used route, which is why those rows are marked `src: 'backfill'`.
    */
-  async function backfill() {
+  function backfill() {
+    return exclusive(scanHistory)
+  }
+
+  async function scanHistory() {
     // Two sources, because one is not enough:
     //  * `sessions.list()` knows only the sessions this process has opened, and
     //    `sessionController` (the cold-safe list) is a namespaced service a root
@@ -308,14 +365,23 @@ function mount(ctx, config, mark = () => {}) {
       }
     }
     const known = await store.load()
-    // The import fills in sessions the store has never seen. Anything already
-    // written — an earlier import row or live deltas — *is* the baseline the
-    // next delta measures from, so importing again would double count.
+    // A session the ledger has never seen is imported in full. A session that
+    // is already in the ledger is only topped up when its projection is ahead
+    // of the ledger sum — that recovers a tail that landed after the last
+    // realtime pass. Re-reading the same projection is a no-op: the ledger
+    // grows by exactly the delta that was written.
     const stored = storedBySession(known)
     const seen = new Set()
+    const liveIds = new Set()
+    for (const candidate of candidates) {
+      if (candidate.kind !== 'live') continue
+      const sessionId = candidate.session?.id ?? candidate.session?.sessionId
+      if (sessionId) liveIds.add(sessionId)
+    }
     let written = 0
     let skipped = 0
     let seededCount = 0
+    let reconciled = 0
     for (const candidate of candidates) {
       const session = candidate.session
       const sessionId = session?.id ?? session?.sessionId
@@ -348,8 +414,6 @@ function mount(ctx, config, mark = () => {}) {
       // is the delta baseline, invisible to every window because of its own
       // day. Skipping it would leave the baseline empty and the next sync would
       // count a whole old session as if it happened today.
-      // A fork is imported even when it already has rows: its ledger may be short of
-      // the baseline it inherited, and topping that up is idempotent.
       const isFork = sessionId ? seedParentOf(session, sessionId) !== null : false
       // A route needs both halves: `modelSelection`'s view is `{lastUsed, next}`,
       // so a session that never ran is `{lastUsed: null}` — truthy, but no route.
@@ -361,86 +425,112 @@ function mount(ctx, config, mark = () => {}) {
         ? ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens']
             .reduce((sum, key) => sum + (Number(usage[key]) || 0), 0)
         : 0
-      if (
-        !sessionId ||
-        seen.has(sessionId) ||
-        !usage ||
-        !hasRoute ||
-        spent <= 0 ||
-        (stored.has(sessionId) && !isFork)
-      ) {
+      if (!sessionId || seen.has(sessionId) || !usage || !hasRoute || spent <= 0) {
         skipped += 1
         continue
       }
-      if (isFork) {
-        seen.add(sessionId)
-        seededCount += await topUpSeeded(session, sessionId, usage, route, stored, ts)
-        // What the fork spent on its own is the growth above the baseline.
-        const baseline = stored.get(sessionId) ?? {}
-        const own = {
-          uncachedInput: Math.max(0, (usage.uncachedInputTokens ?? 0) - (baseline.uncachedInput ?? 0)),
-          cacheRead: Math.max(0, (usage.cacheReadTokens ?? 0) - (baseline.cacheRead ?? 0)),
-          cacheWrite: Math.max(0, (usage.cacheWriteTokens ?? 0) - (baseline.cacheWrite ?? 0)),
-          output: Math.max(0, (usage.outputTokens ?? 0) - (baseline.output ?? 0)),
+      seen.add(sessionId)
+      const existing = stored.get(sessionId)
+      if (!isFork) {
+        if (existing !== undefined && liveIds.has(sessionId)) {
+          // A live session's growth belongs to the realtime delta path, which
+          // runs after this scan (or on its own timer). Writing it here could
+          // race that pass; the live read is fresher anyway.
+          skipped += 1
+          continue
         }
-        if (BUCKETS.some((key) => own[key] > 0)) {
+        if (existing !== undefined) {
+          // Cold session whose ledger is behind its cumulative projection: the
+          // last call(s) happened after the previous realtime write and the
+          // session was disposed before another one could run. Append the
+          // difference under a fresh id so a repeated scan never replaces it.
+          const delta = growthOf(usage, existing)
+          if (delta === null) {
+            skipped += 1
+            continue
+          }
           const row = makeRow({
             ts,
             sessionId,
             provider: route.provider,
             model: route.model,
-            usage: {
-              inputTokens: own.uncachedInput,
-              outputTokens: own.output,
-              cacheReadTokens: own.cacheRead,
-              cacheWriteTokens: own.cacheWrite,
-            },
+            usage: toUsageFields(delta),
             src: 'backfill',
             timeZone,
+            id: `${sessionId}:backfill:${ts}:${++rowSeq}`,
           })
-          if (row !== null) {
-            await store.upsert(row)
-            const entry = stored.get(sessionId) ?? { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, rows: 0 }
-            for (const key of BUCKETS) entry[key] += own[key]
-            entry.rows = (entry.rows ?? 0) + 1
-            stored.set(sessionId, entry)
-            written += 1
+          if (row === null) {
+            skipped += 1
+            continue
           }
+          await store.upsert(row)
+          for (const key of BUCKETS) existing[key] = (existing[key] ?? 0) + delta[key]
+          existing.rows = (existing.rows ?? 0) + 1
+          written += 1
+          reconciled += 1
+          continue
         }
+        const row = makeRow({
+          ts,
+          sessionId,
+          provider: route.provider,
+          model: route.model,
+          usage: {
+            inputTokens: usage.uncachedInputTokens,
+            outputTokens: usage.outputTokens,
+            cacheReadTokens: usage.cacheReadTokens ?? 0,
+            cacheWriteTokens: usage.cacheWriteTokens ?? 0,
+          },
+          src: 'backfill',
+          timeZone,
+        })
+        if (row === null) {
+          skipped += 1
+          continue
+        }
+        await store.upsert(row)
+        stored.set(sessionId, {
+          uncachedInput: row.uncachedInput,
+          cacheRead: row.cacheRead,
+          cacheWrite: row.cacheWrite,
+          output: row.output,
+          rows: 1,
+        })
+        written += 1
         continue
       }
-      const row = makeRow({
-        ts,
-        sessionId,
-        provider: route.provider,
-        model: route.model,
-        usage: {
-          inputTokens: usage.uncachedInputTokens,
-          outputTokens: usage.outputTokens,
-          cacheReadTokens: usage.cacheReadTokens ?? 0,
-          cacheWriteTokens: usage.cacheWriteTokens ?? 0,
-        },
-        src: 'backfill',
-        timeZone,
-      })
-      if (row === null) {
-        skipped += 1
-        continue
+      // A seeded fork inherits its parent's history: top up the ledger-only
+      // baseline, then what the fork spent on its own is the growth above it.
+      // Fresh ids matter here too: an earlier backfilled delta is still this
+      // fork's usage and must survive a later scan.
+      seededCount += await topUpSeeded(session, sessionId, usage, route, stored, ts)
+      const baseline = stored.get(sessionId) ?? {}
+      const own = growthOf(usage, baseline)
+      if (own !== null) {
+        const row = makeRow({
+          ts,
+          sessionId,
+          provider: route.provider,
+          model: route.model,
+          usage: toUsageFields(own),
+          src: 'backfill',
+          timeZone,
+          id: `${sessionId}:backfill:${ts}:${++rowSeq}`,
+        })
+        if (row !== null) {
+          await store.upsert(row)
+          const entry = stored.get(sessionId) ?? { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, rows: 0 }
+          for (const key of BUCKETS) entry[key] = (entry[key] ?? 0) + own[key]
+          entry.rows = (entry.rows ?? 0) + 1
+          stored.set(sessionId, entry)
+          written += 1
+          if (existing !== undefined) reconciled += 1
+        }
       }
-      seen.add(sessionId)
-      await store.upsert(row)
-      stored.set(sessionId, {
-        uncachedInput: row.uncachedInput,
-        cacheRead: row.cacheRead,
-        cacheWrite: row.cacheWrite,
-        output: row.output,
-        rows: 1,
-      })
-      written += 1
     }
     if (written > 0) warn(`my-cost: backfilled ${written} session(s) from cached projections`)
     if (seededCount > 0) warn(`my-cost: seeded ${seededCount} forked session(s) from their parent`)
-    return { imported: written, skipped, seeded: seededCount }
+    return { imported: written, skipped, seeded: seededCount, reconciled }
   }
 
   // ------------------------------------------------------- real-time top-up
@@ -507,6 +597,9 @@ function mount(ctx, config, mark = () => {}) {
       },
       src: 'seeded',
       timeZone,
+      // Each top-up is an additive ledger row; a later shortfall must not
+      // overwrite the amount an earlier one already covered.
+      id: `${sessionId}:seeded:${ts}:${++rowSeq}`,
     })
     if (row === null) return null
     await store.upsert(row)
@@ -566,27 +659,50 @@ function mount(ctx, config, mark = () => {}) {
       // plain array is harmless, while iterating an un-awaited promise silently
       // yields zero sessions (which is how the first version wrote nothing).
       const live = await sessions.list()
+      const pendingAtStart = new Map(pendingSessions)
+      const candidates = new Map()
       for (const session of Array.isArray(live) ? live : []) {
         const sessionId = session?.id ?? session?.sessionId
         if (!sessionId) continue
-        const values = snapshotValues(session) ?? {}
+        // A live session is read fresh — the cumulative projection is the
+        // authority and may already include events after a captured snapshot.
+        const values = snapshotValues(session)
+        // No usable read right now: leave any captured snapshot for the pass
+        // below instead of shadowing it with an empty view.
+        if (values === undefined || values.tokenUsage === undefined) continue
+        candidates.set(sessionId, { session, values })
+      }
+      // Sessions that changed and then left sessions.list() before this pass
+      // ran (a short-lived subagent is the typical case): their last captured
+      // projection view is the only remaining witness and must still be booked.
+      for (const [sessionId, snapshot] of pendingAtStart) {
+        if (!candidates.has(sessionId)) candidates.set(sessionId, snapshot)
+      }
+      const accounted = new Set()
+      for (const [sessionId, candidate] of candidates) {
+        const { session, values: rawValues } = candidate
+        const values = rawValues ?? {}
         const tokenUsage = values.tokenUsage
         const usage = tokenUsage?.totals ?? tokenUsage
-        if (!usage) continue
+        if (!usage) {
+          if (rawValues !== undefined) accounted.add(sessionId)
+          continue
+        }
         const selection = values.modelSelection
         const route = selection?.lastUsed ?? selection
-        if (!route?.provider || !route?.model) continue
+        if (!route?.provider || !route?.model) {
+          accounted.add(sessionId)
+          continue
+        }
         seededRows += await topUpSeeded(session, sessionId, usage, route, stored, now)
         const before = stored.get(sessionId)
         // Row fields are the store's own vocabulary (wire.js BUCKETS); the
         // projection uses provider names. Translate once, here.
-        const delta = {
-          uncachedInput: Math.max(0, (usage.uncachedInputTokens ?? 0) - (before?.uncachedInput ?? 0)),
-          cacheRead: Math.max(0, (usage.cacheReadTokens ?? 0) - (before?.cacheRead ?? 0)),
-          cacheWrite: Math.max(0, (usage.cacheWriteTokens ?? 0) - (before?.cacheWrite ?? 0)),
-          output: Math.max(0, (usage.outputTokens ?? 0) - (before?.output ?? 0)),
+        const delta = growthOf(usage, before)
+        if (delta === null) {
+          accounted.add(sessionId)
+          continue
         }
-        if (BUCKETS.every((key) => delta[key] === 0)) continue
         const row = makeRow({
           ts: now,
           sessionId,
@@ -595,18 +711,27 @@ function mount(ctx, config, mark = () => {}) {
           // Unique per write; the delta itself is the idempotency, not the id.
           turn: 'live',
           step: `${now}-${++syncCounter}`,
-          usage: {
-            inputTokens: delta.uncachedInput,
-            outputTokens: delta.output,
-            cacheReadTokens: delta.cacheRead,
-            cacheWriteTokens: delta.cacheWrite,
-          },
+          usage: toUsageFields(delta),
           src: 'live',
           timeZone,
         })
-        if (row === null) continue
+        if (row === null) {
+          accounted.add(sessionId)
+          continue
+        }
         await store.upsert(row)
+        const entry = before ?? { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, rows: 0 }
+        for (const key of BUCKETS) entry[key] = (entry[key] ?? 0) + delta[key]
+        entry.rows = (entry.rows ?? 0) + 1
+        stored.set(sessionId, entry)
+        accounted.add(sessionId)
         written += 1
+      }
+      // Drop only the snapshots this pass actually accounted for. A newer
+      // snapshot may have arrived while the pass awaited the store; that one
+      // stays for the next pass.
+      for (const sessionId of accounted) {
+        if (pendingSessions.get(sessionId) === pendingAtStart.get(sessionId)) pendingSessions.delete(sessionId)
       }
       if (written > 0) warn(`my-cost: ${reason} sync wrote ${written} live row(s)`)
       if (seededRows > 0) warn(`my-cost: ${reason} sync seeded ${seededRows} forked session(s)`)
@@ -617,22 +742,21 @@ function mount(ctx, config, mark = () => {}) {
     }
   }
 
-  let syncChain = Promise.resolve()
-  /**
-   * Serialise the passes: a boot-time top-up and a user-triggered one can land
-   * at the same instant, and two overlapping read-modify-write cycles would
-   * measure the same baseline and double count.
-   */
-  function syncNow(reason = 'timer') {
-    const run = syncChain.then(
-      () => runSync(reason),
-      () => runSync(reason),
-    )
-    syncChain = run.then(
+  // One queue for every read-modify-write pass over the ledger. Two passes
+  // that overlap (a boot-time top-up, a timer, a manual rescan, pruning) would
+  // otherwise measure the same baseline and book the same growth twice.
+  let ledgerChain = Promise.resolve()
+  function exclusive(work) {
+    const run = ledgerChain.then(work, work)
+    ledgerChain = run.then(
       () => undefined,
       () => undefined,
     )
     return run
+  }
+
+  function syncNow(reason = 'timer') {
+    return exclusive(() => runSync(reason))
   }
 
   let syncQueued = false
@@ -676,8 +800,10 @@ function mount(ctx, config, mark = () => {}) {
       if (typeof lookup?.onChanged === 'function') {
         scoped.effect(
           () =>
-            lookup.onChanged((session, key) => {
-              if (key === 'tokenUsage') scheduleSync('projection')
+            lookup.onChanged((session, key, value) => {
+              if (key !== 'tokenUsage') return
+              rememberSession(session, value)
+              scheduleSync('projection')
             }),
           'my-cost: projection hook',
         )
@@ -718,10 +844,9 @@ function mount(ctx, config, mark = () => {}) {
   }, 'my-cost: realtime sync timer')
 
   mark('session/event')
-  // The event feed is only a *trigger*: rows are written from the delta between
-  // the store and the session's cumulative projection. Writing `event.usage`
-  // here as well would count the same tokens twice (and this event never
-  // reached a root-scoped plugin anyway — the store had no live row at all).
+  // The event feed is a *trigger* and a snapshot point: rows are written from
+  // the delta between the store and the session's cumulative projection.
+  // Writing `event.usage` here as well would count the same tokens twice.
   ctx.on('session/event', (first, second) => {
     const { event, session } = splitArgs(first, second)
     if (!event) return
@@ -729,15 +854,21 @@ function mount(ctx, config, mark = () => {}) {
     sessionsSeen.add(sessionId)
     const nextRoute = routeOf(event, routes.get(sessionId))
     if (nextRoute) routes.set(sessionId, nextRoute)
-    if (event.type === 'assistant/message') scheduleSync('session-event')
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+      // Capture the session while it is still available; the debounced pass may
+      // run after a short-lived child has been detached from sessions.list().
+      rememberSession(session)
+      scheduleSync('session-event')
+    }
   })
 
   async function report(days = retentionDays) {
     const window = Math.max(1, Math.min(365, Number(days) || retentionDays))
     const rows = await store.load()
-    // `seeded` rows carry a forked session's inherited baseline. They exist so the
-    // next delta is measured from the right place, and must never be counted.
-    const counted = rows.filter((row) => row.src !== 'seeded')
+    // `seeded` rows carry a forked session's inherited baseline and `pruned`
+    // rows carry expired history as ledger only. Both exist so the next delta
+    // is measured from the right place, and neither is reportable usage.
+    const counted = rows.filter((row) => row.src !== 'seeded' && row.src !== 'pruned')
     const kept = counted.filter((row) => row.day >= cutoffDay(Date.now(), window, timeZone))
     const snapshot = rollup(kept)
     return {

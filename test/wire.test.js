@@ -83,6 +83,19 @@ test('makeRow returns null when the event carries no usable usage', () => {
   assert.equal(makeRow({ ...base, usage: { inputTokens: 0, outputTokens: 0 } }).id, 's:1:1')
 })
 
+test('makeRow honours an explicit id over the derived one', () => {
+  const r = makeRow({
+    ts: 1,
+    sessionId: 's',
+    provider: 'p',
+    model: 'm',
+    usage: { inputTokens: 1, outputTokens: 1 },
+    src: 'backfill',
+    id: 's:backfill:1:1',
+  })
+  assert.equal(r.id, 's:backfill:1:1')
+})
+
 test('sumBuckets adds every bucket field', () => {
   assert.deepEqual(sumBuckets([row({}), row({ uncachedInput: 1, cacheRead: 2, cacheWrite: 3, output: 4 })]), {
     uncachedInput: 101,

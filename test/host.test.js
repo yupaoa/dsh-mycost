@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -43,6 +43,7 @@ function fakeContext({
   const tools = []
   const effects = []
   const registered = []
+  const changeListeners = []
   /** Inject callbacks held back to model a service that is not up yet. */
   const deferred = []
   const ctx = {
@@ -108,6 +109,13 @@ function fakeContext({
             }
             return { asOfSeq: 0, values }
           }),
+          // The registry's change feed. Real hosts call each listener once per
+          // event with the validated wire view; the harness lets a test emit
+          // the same call explicitly.
+          onChanged(listener) {
+            changeListeners.push(listener)
+            return () => {}
+          },
         }
       }
       if (key === 'sessionQuery') return { listSessions: async () => cold.map((header) => ({ header })) }
@@ -144,6 +152,10 @@ function fakeContext({
     emitReversed(event, session = { id: 's1' }) {
       for (const handler of listeners.get('session/event') ?? []) handler(event, session)
     },
+    /** Announce one projection change, as `sessionProjections.onChanged` would. */
+    projectionChanged(session, key, value, seq = 0) {
+      for (const listener of changeListeners) listener(session, key, value, seq)
+    },
   }
 }
 
@@ -179,6 +191,14 @@ function routeCall(handler) {
 async function boot(options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'mycost-home-'))
   process.env.DSH_HOME = home
+  if (options.rows) {
+    await mkdir(join(home, 'my-cost'), { recursive: true })
+    await writeFile(
+      join(home, 'my-cost', 'usage.v1.jsonl'),
+      `${options.rows.map((row) => JSON.stringify(row)).join('\n')}\n`,
+      'utf8',
+    )
+  }
   const harness = fakeContext(options)
   apply(harness.ctx, { retentionDays: 30, timeZone: 'Asia/Shanghai', ...(options.config ?? {}) })
   const route = harness.routes.at(-1)
@@ -799,4 +819,170 @@ test('a fork smaller than its parent contributes nothing', async () => {
   assert.equal(report.totals.cacheRead, 9000, 'only the parent is real usage')
   assert.equal(report.totals.output, 500)
   assert.equal(report.count, 1, 'the fork never spent anything of its own')
+})
+
+// ------------------------------------------- missed tails and the ledger
+
+test('a tokenUsage change is still booked when the session is disposed before the debounce fires', async () => {
+  // Subagents can settle and be torn down between the projection event and
+  // the 700 ms debounced sync. The live list alone is then already empty; the
+  // snapshot captured from the change feed is what closes that race.
+  const sessions = []
+  const harness = await boot({ sessions })
+  await harness.rpc('backfill', {}) // settle the boot passes on the empty list
+
+  const child = listed('s-child', {
+    projections: {
+      tokenUsage: {
+        totals: { uncachedInputTokens: 120, cacheReadTokens: 340, cacheWriteTokens: 0, outputTokens: 45 },
+      },
+      modelSelection: { lastUsed: { provider: 'chatecnu', model: 'ecnu-max' } },
+    },
+  })
+  harness.projectionChanged(child, 'tokenUsage', child.projections.tokenUsage.totals)
+  // The session never enters `sessions` here: it is gone from sessions.list()
+  // by the time the debounce timer runs.
+
+  let report
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    report = await harness.rpc('report', {})
+    if (report.totals.cacheRead === 340) break
+  }
+  assert.equal(report.totals.cacheRead, 340, 'the captured tail must still be booked')
+  assert.equal(report.totals.uncachedInput, 120)
+  assert.equal(report.totals.output, 45)
+  assert.equal(report.live, 1)
+})
+
+test('a cold session is topped up when a missed tail left its ledger behind its projection', async () => {
+  const sessions = [listed('s-child')]
+  const cold = []
+  const harness = await boot({ sessions, cold })
+  await harness.rpc('backfill', {}) // baseline 1000 / 9000 / 0 / 500
+
+  // One live call lands in the ledger: 1200 / 10000 / 0 / 640.
+  sessions[0] = listed('s-child', {
+    projections: {
+      tokenUsage: { totals: { uncachedInputTokens: 1200, cacheReadTokens: 10000, cacheWriteTokens: 0, outputTokens: 640 } },
+      modelSelection: { lastUsed: { provider: 'chatecnu', model: 'ecnu-max' } },
+    },
+  })
+  await harness.rpc('backfill', {})
+  assert.equal((await harness.rpc('report', {})).totals.cacheRead, 10000)
+
+  // The final call was never booked and the child has been disposed. Only the
+  // cold corpus still knows it: projection 1350 / 11200 / 30 / 720.
+  sessions.length = 0
+  cold.push(coldHeader('s-child', {
+    values: {
+      tokenUsage: { totals: { uncachedInputTokens: 1350, cacheReadTokens: 11200, cacheWriteTokens: 30, outputTokens: 720 } },
+      modelSelection: { lastUsed: { provider: 'chatecnu', model: 'ecnu-max' } },
+      sessionListMetadata: { blank: false, lastPromptAt: COLD_PROMPT_AT },
+    },
+  }))
+  await harness.rpc('backfill', {})
+  const repaired = await harness.rpc('report', {})
+  assert.deepEqual(repaired.totals, { uncachedInput: 1350, cacheRead: 11200, cacheWrite: 30, output: 720 })
+  assert.equal(repaired.count, 3, 'import row + live delta + the recovered tail')
+
+  // A second scan is a no-op: the delta row has its own id and the ledger holds.
+  await harness.rpc('backfill', {})
+  const again = await harness.rpc('report', {})
+  assert.deepEqual(again.totals, repaired.totals)
+  assert.equal(again.count, 3)
+
+  // A projection reading lower than the ledger never produces a negative row.
+  cold[0].values.tokenUsage.totals.outputTokens = 700
+  await harness.rpc('backfill', {})
+  const lower = await harness.rpc('report', {})
+  assert.deepEqual(lower.totals, repaired.totals)
+  assert.equal(lower.count, 3)
+})
+
+test('a cold fork keeps every backfilled delta when it grows more than once', async () => {
+  const sessions = [listed('parent')]
+  const cold = []
+  const harness = await boot({ sessions, cold })
+  await harness.rpc('backfill', {})
+
+  const forkHeader = (extra) => coldHeader('s-fork', {
+    isSeeded: true,
+    parentSession: 'parent',
+    values: {
+      tokenUsage: {
+        totals: {
+          uncachedInputTokens: 1000 + extra,
+          cacheReadTokens: 9000 + extra * 2,
+          cacheWriteTokens: 0,
+          outputTokens: 500 + extra,
+        },
+      },
+      modelSelection: { lastUsed: { provider: 'chatecnu', model: 'ecnu-max' } },
+      sessionListMetadata: { blank: false, lastPromptAt: COLD_PROMPT_AT },
+    },
+  })
+  cold.push(forkHeader(300))
+  await harness.rpc('backfill', {})
+  let report = await harness.rpc('report', {})
+  assert.equal(report.totals.uncachedInput, 1300, 'parent 1000 + fork own 300')
+
+  cold[0] = forkHeader(500)
+  await harness.rpc('backfill', {})
+  report = await harness.rpc('report', {})
+  assert.equal(report.totals.uncachedInput, 1500, 'the fork grew again; the first delta must not be replaced')
+  assert.equal(report.totals.cacheRead, 10000)
+  assert.equal(report.totals.output, 1000)
+})
+
+const ledgerRow = (id, over = {}) => ({
+  id,
+  ts: Date.now(),
+  day: dayKey(Date.now(), 'Asia/Shanghai'),
+  sessionId: 's-old',
+  provider: 'chatecnu',
+  model: 'ecnu-max',
+  turn: null,
+  step: null,
+  src: 'live',
+  uncachedInput: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  output: 0,
+  ...over,
+})
+
+test('pruning carries expired usage as an uncounted ledger and backfill does not charge it again', async () => {
+  const expiredDay = dayKey(Date.now() - 40 * DAY, 'Asia/Shanghai')
+  const today = dayKey(Date.now(), 'Asia/Shanghai')
+  const harness = await boot({
+    sessions: [],
+    cold: [coldHeader('s-old', {
+      values: {
+        tokenUsage: { totals: { uncachedInputTokens: 70, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } },
+        modelSelection: { lastUsed: { provider: 'xiaomi', model: 'mimo-v2.6-flash' } },
+        sessionListMetadata: { blank: false, lastPromptAt: COLD_PROMPT_AT },
+      },
+    })],
+    rows: [
+      // 50 tokens aged out of retention; 20 were recorded today.
+      ledgerRow('s-old:old-live', { day: expiredDay, uncachedInput: 50 }),
+      ledgerRow('s-old:today-live', { day: today, uncachedInput: 20 }),
+    ],
+  })
+  await harness.rpc('prune', {})
+  // The cold projection (70) is fully accounted for: 50 in the pruned ledger + 20 live.
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', { days: 30 })
+  assert.equal(report.totals.uncachedInput, 20, 'aged-out usage must not be re-booked as a missed tail')
+  assert.equal(report.count, 1)
+
+  const raw = (await readFile(join(harness.home, 'my-cost', 'usage.v1.jsonl'), 'utf8'))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+  const ledger = raw.find((row) => row.src === 'pruned')
+  assert.ok(ledger, 'the expired amount must survive as a pruned ledger row')
+  assert.equal(ledger.uncachedInput, 50)
+  assert.equal(raw.some((row) => row.id === 's-old:old-live'), false, 'the expired report row itself is gone')
 })

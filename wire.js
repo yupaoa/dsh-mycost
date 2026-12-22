@@ -64,11 +64,14 @@ export function makeRow(input) {
     usage,
     src = 'live',
     timeZone = LOCAL_TZ,
+    id: explicitId,
   } = input
   const buckets = normalizeUsage(usage)
   if (buckets === null) return null
   return {
-    id: src === 'backfill' ? `${sessionId}:backfill` : `${sessionId}:${turn}:${step}`,
+    // A caller may supply its own id for a row that must not collide with an
+    // earlier row of the same session (backfill deltas, seeded top-ups).
+    id: explicitId ?? (src === 'backfill' ? `${sessionId}:backfill` : `${sessionId}:${turn}:${step}`),
     ts,
     day: dayKey(ts, timeZone),
     sessionId,

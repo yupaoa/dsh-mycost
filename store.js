@@ -11,6 +11,9 @@ import { dirname } from 'node:path'
 const isRow = (value) =>
   value !== null && typeof value === 'object' && typeof value.id === 'string' && typeof value.day === 'string'
 
+/** The four usage buckets a pruned ledger row carries. */
+const BUCKETS = ['uncachedInput', 'cacheRead', 'cacheWrite', 'output']
+
 /**
  * @param {{file: string, onWarn?: (message: string) => void}} options
  */
@@ -80,17 +83,79 @@ export function createStore({ file, onWarn = () => {} }) {
       })
     },
 
-    /** Drop rows before `cutoff` (inclusive keep) and compact the file atomically. */
+    /**
+     * Drop report rows before `cutoff` (inclusive keep) and compact the file
+     * atomically.
+     *
+     * Expired realtime rows are not simply thrown away: their totals are
+     * folded into one uncounted `pruned` ledger row per session (kept forever
+     * like `backfill`/`seeded`). The delta paths compare a session's cumulative
+     * projection against the sum of its rows, so dropping the rows without a
+     * ledger would make a resumed session look like it had spent its expired
+     * history all over again.
+     */
     prune(cutoff) {
       return serial(async () => {
         if (!loaded) await readAll()
-        // Baseline rows (`backfill` and the `seeded` row of a forked session) are
-        // the ledger: the next delta is measured from them. Dropping one would make
-        // the following sync re-count a whole session as if it happened today.
-        const kept = [...rows.values()].filter(
-          (row) => row.day >= cutoff || row.src === 'backfill' || row.src === 'seeded',
-        )
-        const removed = rows.size - kept.length
+        const kept = []
+        /** Existing pruned ledger rows, re-emitted merged with new expiries. */
+        const carried = new Map()
+        /** sessionId → totals of the expired report rows being dropped now. */
+        const expired = new Map()
+        let removed = 0
+        for (const row of rows.values()) {
+          if (row.src === 'pruned') {
+            if (typeof row.sessionId === 'string' && row.sessionId !== '') carried.set(row.sessionId, row)
+            else kept.push(row)
+            continue
+          }
+          // Baseline rows (`backfill` and the `seeded` row of a forked session)
+          // are the ledger: the next delta is measured from them. Dropping one
+          // would make the following sync re-count a whole session as if it
+          // happened today.
+          if (row.day >= cutoff || row.src === 'backfill' || row.src === 'seeded') {
+            kept.push(row)
+            continue
+          }
+          removed += 1
+          if (typeof row.sessionId !== 'string' || row.sessionId === '') continue
+          let entry = expired.get(row.sessionId)
+          if (entry === undefined) {
+            entry = {
+              day: row.day,
+              provider: row.provider,
+              model: row.model,
+              uncachedInput: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              output: 0,
+            }
+            expired.set(row.sessionId, entry)
+          }
+          if (row.day > entry.day) entry.day = row.day
+          for (const key of BUCKETS) entry[key] += Number(row[key]) || 0
+        }
+        for (const [sessionId, row] of carried) {
+          if (!expired.has(sessionId)) kept.push(row)
+        }
+        for (const [sessionId, add] of expired) {
+          const before = carried.get(sessionId)
+          kept.push({
+            id: `${sessionId}:pruned`,
+            ts: Date.now(),
+            day: before !== undefined && before.day > add.day ? before.day : add.day,
+            sessionId,
+            provider: before?.provider ?? add.provider ?? 'unknown',
+            model: before?.model ?? add.model ?? 'unknown',
+            turn: null,
+            step: null,
+            src: 'pruned',
+            uncachedInput: (Number(before?.uncachedInput) || 0) + add.uncachedInput,
+            cacheRead: (Number(before?.cacheRead) || 0) + add.cacheRead,
+            cacheWrite: (Number(before?.cacheWrite) || 0) + add.cacheWrite,
+            output: (Number(before?.output) || 0) + add.output,
+          })
+        }
         if (removed === 0) return 0
         const body = kept.map((row) => `${JSON.stringify(row)}\n`).join('')
         const temporary = `${file}.tmp`
