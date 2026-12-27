@@ -1052,9 +1052,7 @@ window.__ModuleLoader__.load({
           h(
             'span',
             null,
-            `${t('backfillShort')} ${data.backfilled} · ${t('liveShort')} ${data.live ?? 0}${
-              data.droppedForMissingRoute > 0 ? ` · ${t('dropped')} ${data.droppedForMissingRoute}` : ''
-            }`,
+            `${t('backfillShort')} ${data.backfilled} · ${t('liveShort')} ${data.live ?? 0}`,
           ),
           data.backfilled > 0 ? h('span', null, t('backfillNote').replace('{n}', String(data.backfilled))) : null,
         ),
@@ -1286,7 +1284,6 @@ window.__ModuleLoader__.load({
         inOut: '输入 : 输出',
         source: '数据源',
         rows: '行',
-        dropped: '缺少模型信息的记录',
         guideTitle: 'Token 用量',
         guideDescription: '最近 30 天的缓存命中、未命中与输出用量，可按模型 / 提供商 / 天查看。',
         tokensTotal: '总计 token',
@@ -1328,7 +1325,6 @@ window.__ModuleLoader__.load({
         inOut: 'input : output',
         source: 'Data source',
         rows: 'rows',
-        dropped: 'records without a model',
         guideTitle: 'Token usage',
         guideDescription: 'Cache hit, cache miss and output tokens for the last 30 days, by model, provider or day.',
         tokensTotal: 'total tokens',

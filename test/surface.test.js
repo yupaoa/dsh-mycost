@@ -27,6 +27,14 @@ const FORBIDDEN = [
   'requestRejection',
   'admit(',
   "'connection'",
+  // DSH 0.4 moved request/header routing metadata under data.header.config.
+  // Usage attribution already reads the modelSelection projection; this
+  // request-event bookkeeping was never consumed and only produced a counter
+  // that always stayed at zero.
+  'routeOf(',
+  'sessionsSeen',
+  "'request/header'",
+  'droppedForMissingRoute',
 ]
 
 test('the host half references no dead or removed host surface', async () => {

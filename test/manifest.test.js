@@ -20,5 +20,5 @@ test('the manifest declares the dsh floor this code needs', async () => {
 
 test('the manifest version tracks the shipped feature set', async () => {
   const value = await manifest()
-  assert.equal(value.version, '0.3.2', '0.3.2 recovers missed usage tails without double counting')
+  assert.equal(value.version, '0.3.3', '0.3.3 retires dead route diagnostics without changing accounting')
 })

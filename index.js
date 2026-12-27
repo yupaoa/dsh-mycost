@@ -73,23 +73,6 @@ function toUsageFields(delta) {
 /** Monotonic suffix for ledger rows that must never replace an earlier row. */
 let rowSeq = 0
 
-/** Route for one session, from the newest logged request envelope. */
-function routeOf(event, previous) {
-  if (event.type === 'request/context') {
-    const provider = event.data?.provider
-    const model = event.data?.model
-    if (typeof provider === 'string' && typeof model === 'string') return { provider, model }
-    return previous
-  }
-  if (event.type === 'request/header') {
-    const config = event.data?.config
-    if (typeof config?.provider === 'string' && typeof config?.model === 'string') {
-      return { provider: config.provider, model: config.model }
-    }
-  }
-  return previous
-}
-
 /**
  * A plugin that throws inside `apply` aborts the whole web boot
  * (`web boot: N entry did not activate`) and the harness reports nothing
@@ -227,17 +210,12 @@ function mount(ctx, config, mark = () => {}) {
     pendingSessions.set(sessionId, { session, values })
   }
 
-  /** sessionId → {provider, model}; overwritten whenever the route changes. */
-  const routes = new Map()
-  /** Sessions observed before any route was logged. */
-  const sessionsSeen = new Set()
   /** Session store, captured once the scoped service becomes available. */
   let sessions
   /** Session projection reader (`tokenUsage`, `modelSelection`). */
   let projections
   /** Cold-session enumerator (`sessionQuery.listSessions()`). */
   let coldQuery
-  let droppedForMissingRoute = 0
 
   const cutoff = () => cutoffDay(Date.now(), retentionDays, timeZone)
 
@@ -850,10 +828,6 @@ function mount(ctx, config, mark = () => {}) {
   ctx.on('session/event', (first, second) => {
     const { event, session } = splitArgs(first, second)
     if (!event) return
-    const sessionId = session?.id ?? event.sessionId ?? 'unknown'
-    sessionsSeen.add(sessionId)
-    const nextRoute = routeOf(event, routes.get(sessionId))
-    if (nextRoute) routes.set(sessionId, nextRoute)
     if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
       // Capture the session while it is still available; the debounced pass may
       // run after a short-lived child has been detached from sessions.list().
@@ -879,7 +853,6 @@ function mount(ctx, config, mark = () => {}) {
       rows: kept.length,
       stored: rows.length,
       today: dayKey(Date.now(), timeZone),
-      droppedForMissingRoute,
       backfilled: kept.filter((row) => row.src === 'backfill').length,
       live: kept.filter((row) => row.src === 'live').length,
       totals: snapshot.totals,
@@ -980,9 +953,6 @@ function mount(ctx, config, mark = () => {}) {
                   `- ${row.provider}/${row.model}  ${formatTokens(row.metrics.total)}  (未命中 ${formatTokens(row.totals.uncachedInput)}，缓存读 ${formatTokens(row.totals.cacheRead)}，输出 ${formatTokens(row.totals.output)}，命中率 ${row.metrics.hitRate === null ? '—' : `${(row.metrics.hitRate * 100).toFixed(1)}%`})`,
                 )
               }
-            }
-            if (data.droppedForMissingRoute > 0) {
-              lines.push('', `注：${data.droppedForMissingRoute} 次调用因未记录到 provider/model 未计入。`)
             }
             return lines.join('\n')
           },

@@ -199,7 +199,6 @@ const report = {
   timeZone: 'Asia/Shanghai',
   count: 63,
   backfilled: 63,
-  droppedForMissingRoute: 0,
   totals: { uncachedInput: 33_800_000, cacheRead: 648_300_000, cacheWrite: 0, output: 4_700_000 },
   metrics: {
     total: 686_800_000,
@@ -353,6 +352,18 @@ test('the settings page reports where the data lives and how much it covers', as
   assert.match(text, /63/, 'the covered row count should be visible')
   assert.match(text, /source/, 'the data-source block should be visible')
   assert.match(text, /byProvider/, 'the provider table should be visible')
+})
+
+test('the data source ignores the retired missing-route counter', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+
+  const legacy = { ...report, droppedForMissingRoute: 98_765 }
+  const rpc = { call: async () => ({ ok: true, value: legacy }) }
+  const text = await React.__settle(Section, { rpc, t: (key) => key })
+  assert.doesNotMatch(text, /dropped|98765/, 'a retired diagnostic must not leak back into the data-source footnote')
 })
 
 test('the settings page rescans history through the backfill endpoint', async () => {

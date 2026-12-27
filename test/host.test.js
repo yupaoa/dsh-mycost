@@ -283,6 +283,18 @@ test('the report carries a dense day series for the trend view', async () => {
   assert.deepEqual(summed, report.totals, 'the trend must reconcile with the pooled total')
 })
 
+test('the report and tool omit the retired missing-route counter', async () => {
+  const harness = await boot({ sessions: [listed('s1')] })
+  await harness.rpc('backfill', {})
+  const report = await harness.rpc('report', {})
+
+  assert.equal(Object.hasOwn(report, 'droppedForMissingRoute'), false, 'the counter could never be incremented')
+
+  const tool = harness.tools.find((item) => item.name === 'usage_report')
+  assert.ok(tool, 'usage_report should be registered')
+  assert.doesNotMatch(await tool.execute({}), /未记录到 provider\/model|droppedForMissingRoute/)
+})
+
 test('a stalled tokenUsage unit is not imported from its accepted prefix', async () => {
   // rc.1 keeps the key in `values` when a unit's transition threw — it carries
   // the view of the prefix the unit accepted — and flags it in `meta[key].error`
@@ -582,6 +594,34 @@ test('a live session is imported once, then topped up by the delta', async () =>
   assert.equal(after.totals.output, 570)
   assert.equal(after.backfilled, 1)
   assert.equal(after.live, 1)
+})
+
+test('rc.1 tokenUsage v3 books a recovered attempt as one cumulative growth', async () => {
+  // rc.1 keeps a finished attempt's usage and adds the next settlement in the
+  // same turn/step. The tokenUsage view is already their cumulative total:
+  // finished input/cacheRead/output 10/3/2, recovered request 4/1/5,
+  // so the wire view moves from 10/3/2 to 14/4/7. The plugin must book only
+  // that cumulative delta, never add the recovered attempt a second time.
+  const session = (input, read, output) =>
+    listed('s-recovered', {
+      projections: {
+        tokenUsage: { totals: { uncachedInputTokens: input, cacheReadTokens: read, cacheWriteTokens: 0, outputTokens: output } },
+        modelSelection: { lastUsed: { provider: 'chatecnu', model: 'ecnu-max' } },
+      },
+    })
+  const sessions = [session(10, 3, 2)]
+  const harness = await boot({ sessions })
+  await harness.rpc('backfill', {})
+
+  sessions[0] = session(14, 4, 7)
+  await harness.rpc('backfill', {})
+
+  const report = await harness.rpc('report', {})
+  assert.equal(report.count, 2, 'one baseline row and one growth row')
+  assert.deepEqual(report.totals, { uncachedInput: 14, cacheRead: 4, cacheWrite: 0, output: 7 })
+  assert.equal(report.live, 1)
+  assert.equal((await harness.rpc('backfill', {})).live, 0, 'the recovered attempt must not be booked again')
+  assert.equal((await harness.rpc('report', {})).count, 2)
 })
 
 test('an unchanged session writes no delta', async () => {
