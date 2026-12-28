@@ -1026,3 +1026,31 @@ test('pruning carries expired usage as an uncounted ledger and backfill does not
   assert.equal(ledger.uncachedInput, 50)
   assert.equal(raw.some((row) => row.id === 's-old:old-live'), false, 'the expired report row itself is gone')
 })
+
+test('a report computes the window cutoff once, not once per ledger row', async () => {
+  const today = dayKey(Date.now(), 'Asia/Shanghai')
+  const rows = Array.from({ length: 400 }, (_, index) =>
+    ledgerRow(`s-old:row-${index}`, { day: today, uncachedInput: index + 1 }))
+  const harness = await boot({ sessions: [], rows })
+  // Let the boot-time backfill/sync settle against the empty session list.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  await harness.rpc('report', { days: 1 })
+
+  const RealDateTimeFormat = Intl.DateTimeFormat
+  let constructed = 0
+  class CountingDateTimeFormat extends RealDateTimeFormat {
+    constructor(...args) {
+      super(...args)
+      constructed += 1
+    }
+  }
+  Intl.DateTimeFormat = CountingDateTimeFormat
+  let report
+  try {
+    report = await harness.rpc('report', { days: 1 })
+  } finally {
+    Intl.DateTimeFormat = RealDateTimeFormat
+  }
+  assert.equal(report.count, 400, 'the fixture rows should all be in the report')
+  assert.ok(constructed <= 6, `the cutoff must be hoisted out of the per-row filter (constructed ${constructed} formatters)`)
+})

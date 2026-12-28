@@ -289,6 +289,111 @@ test('the plugins-page switch writes usageReportToolEnabled', async () => {
   assert.deepEqual(calls, [[{ op: 'set', path: ['usageReportToolEnabled'], value: false }]])
 })
 
+test('the plugins-page switch row follows the host settings row pattern', async () => {
+  const { module, React } = await loadClient()
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: { usageReportToolEnabled: true }, writable: true, revision: 1 }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
+  const harness = fakeCtx({ configForm: scope })
+  module.apply(harness.ctx)
+  const card = harness.slots.find((item) => item.spec.name === 'plugins.bundle.config')
+  const props = { view: 'page', t: (key) => key, configForm: scope }
+
+  await React.__settle(card.component, props)
+  const all = (predicate) => React.__all(card.component, props, predicate)
+  const row = all((element) => element.props?.className === 'dsh-mycost-settings-toggle-row')[0]
+  assert.ok(row, 'the switch row should use the host-like row class')
+  const wrapper = all((element) => element.props?.className === 'dsh-mycost-settings-section')[0]
+  assert.ok(wrapper, 'the row block should not be wrapped in its own bordered card')
+  assert.equal(wrapper.props.style, undefined, 'the host section owns the page layout, not inline box styles')
+
+  const style = all((element) => element.type === 'style')[0]
+  assert.ok(style, 'the row styles should render as a component-local style element')
+  const css = style.props.dangerouslySetInnerHTML?.__html ?? ''
+  assert.match(css, /\.dsh-mycost-settings-section\s*\{[^}]*display:\s*grid[^}]*gap:\s*6px[^}]*padding:\s*12px 0/)
+  assert.match(css, /\.dsh-mycost-settings-toggle-row\s*\{[^}]*align-items:\s*flex-start[^}]*gap:\s*16px[^}]*font-size:\s*13px/)
+  assert.match(css, /\.dsh-mycost-settings-hint\s*\{[^}]*font-size:\s*12px[^}]*color:\s*var\(--dsw-alias-label-tertiary\)/)
+  assert.match(css, /\.dsh-mycost-switch\s*\{[^}]*width:\s*36px[^}]*height:\s*20px[^}]*background:\s*var\(--dsw-alias-border-l3\)/)
+  assert.match(css, /\.dsh-mycost-switch\[aria-checked='true'\]\s*\{[^}]*background:\s*var\(--dsw-alias-brand-primary\)/)
+  assert.match(css, /\.dsh-mycost-switch-thumb\s*\{[^}]*background:\s*var\(--dsw-alias-label-primary-foreground\)/)
+  assert.match(css, /\.dsh-mycost-switch\[aria-checked='true'\] \.dsh-mycost-switch-thumb\s*\{[^}]*translateX\(16px\)/)
+  assert.match(css, /\.dsh-mycost-switch:focus-visible\s*\{[^}]*--dsw-focus-ring-width/)
+  assert.doesNotMatch(css, /--dsw-alias-state-focus-border|--dsw-alias-state-error(?!-primary)|#4c8bf5|#fff\b/)
+
+  const button = all((element) => element.props?.role === 'switch')[0]
+  assert.ok(button, 'the card should render a switch')
+  assert.equal(button.props.className, 'dsh-mycost-switch')
+  assert.equal(button.props['aria-checked'], true)
+  assert.equal(button.props['aria-label'], 'toolSwitch')
+  const hint = all((element) => element.props?.className === 'dsh-mycost-settings-hint')[0]
+  assert.ok(hint, 'the hint text should sit below the row')
+  assert.equal(button.props['aria-describedby'], hint.props.id)
+  assert.equal(hint.props.id, 'dsh-mycost-tool-switch-hint')
+  const thumb = all((element) => element.props?.className === 'dsh-mycost-switch-thumb')[0]
+  assert.ok(thumb, 'the switch should render its thumb span')
+})
+
+test('a failed plugins-page switch write is announced as an alert', async () => {
+  const { module, React } = await loadClient()
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: { usageReportToolEnabled: true }, writable: true, revision: 1 }),
+    subscribe: () => () => {},
+    mutate: async () => false,
+  }
+  const harness = fakeCtx({ configForm: scope })
+  module.apply(harness.ctx)
+  const card = harness.slots.find((item) => item.spec.name === 'plugins.bundle.config')
+  const props = { view: 'page', t: (key) => key, configForm: scope }
+
+  await React.__settle(card.component, props)
+  const button = React.__find(card.component, props, (element) => element.props?.role === 'switch')
+  await button.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await React.__settle(card.component, props)
+  const alert = React.__find(card.component, props, (element) => element.props?.role === 'alert')
+  assert.ok(alert, 'a failed save should be announced')
+  assert.match(React.__render(alert), /toolSwitchFailed/)
+})
+
+test('the plugins-page switch flips at once while the host write is in flight', async () => {
+  const { module, React } = await loadClient()
+  let enabled = true
+  let release
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: { usageReportToolEnabled: enabled }, writable: true, revision: 1 }),
+    subscribe: () => () => {},
+    mutate: (ops) =>
+      new Promise((resolve) => {
+        release = () => {
+          enabled = ops[0].value
+          resolve(true)
+        }
+      }),
+  }
+  const harness = fakeCtx({ configForm: scope })
+  module.apply(harness.ctx)
+  const card = harness.slots.find((item) => item.spec.name === 'plugins.bundle.config')
+  const props = { view: 'page', t: (key) => key, configForm: scope }
+  const readSwitch = () => React.__find(card.component, props, (element) => element.props?.role === 'switch')
+
+  await React.__settle(card.component, props)
+  assert.equal(readSwitch().props['aria-checked'], true)
+
+  readSwitch().props.onClick()
+  const pending = readSwitch()
+  assert.equal(pending.props['aria-checked'], false, 'the knob should flip before the host answers')
+  assert.equal(pending.props.disabled, true, 'a write in flight should refuse a second click')
+
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await React.__settle(card.component, props)
+  const settled = readSwitch()
+  assert.equal(settled.props['aria-checked'], false)
+  assert.equal(settled.props.disabled, false)
+})
+
 test('a report payload reaches the screen', async () => {
   const { module, React } = await loadClient()
   const harness = fakeCtx()
@@ -1000,7 +1105,7 @@ test('an empty window says so instead of drawing empty columns', async () => {
   assert.equal(React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col').length, 0)
 })
 
-test('switching into the trend view never flashes the other window’s columns', async () => {
+test('switching into the trend view keeps the old page up until the columns arrive', async () => {
   const { module, React } = await loadClient()
   const harness = fakeCtx()
   module.apply(harness.ctx)
@@ -1035,11 +1140,13 @@ test('switching into the trend view never flashes the other window’s columns',
     0,
     'the 30-day payload must never be drawn as the 7-day trend',
   )
-  assert.match(React.__render(tree), /loading/)
+  const text = React.__render(tree)
+  assert.doesNotMatch(text, /loading/, 'no loading placeholder while the old page waits')
+  assert.match(text, /structureRatio/, 'the old summary page stays up until the new data arrives')
   release?.()
 })
 
-test('the summary keeps its last numbers up while another window loads', async () => {
+test('the summary keeps its last page and selection up until the new window arrives', async () => {
   const { module, React } = await loadClient()
   const harness = fakeCtx()
   module.apply(harness.ctx)
@@ -1051,9 +1158,9 @@ test('the summary keeps its last numbers up while another window loads', async (
     call: (channel, endpoint, payload) => {
       if (endpoint !== 'report') return Promise.resolve({ ok: true, value: {} })
       calls += 1
-      if (calls === 1) return Promise.resolve({ ok: true, value: { ...report, days: payload.days } })
+      if (calls === 1) return Promise.resolve({ ok: true, value: { ...report, days: payload.days, count: 30 } })
       return new Promise((resolve) => {
-        release = () => resolve({ ok: true, value: { ...report, days: payload.days } })
+        release = () => resolve({ ok: true, value: { ...report, days: payload.days, count: 1 } })
       })
     },
   }
@@ -1065,9 +1172,115 @@ test('the summary keeps its last numbers up while another window loads', async (
   await today.props.onClick()
   const tree = await React.__pass(Section, props)
   const text = React.__render(tree)
-  assert.match(text, /686\.8M/, 'the old numbers stay readable during the swap')
-  assert.doesNotMatch(text, /loading/, 'no loading line in the summary: same page, same shape')
+  assert.doesNotMatch(text, /loading/, 'no loading placeholder while the old page waits')
+  assert.match(text, /30 calls/, 'the old summary numbers stay on screen')
+  assert.match(text, /686\.8M/)
+  assert.doesNotMatch(text, /1 calls/, 'today’s numbers must not appear before they arrive')
   release?.()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const done = React.__render(await React.__pass(Section, props))
+  assert.match(done, /1 calls/)
+  assert.doesNotMatch(done, /30 calls/)
+})
+
+test('the window chips keep the old selection until the new data lands', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+
+  let calls = 0
+  let release = null
+  const rpc = {
+    call: (channel, endpoint, payload) => {
+      if (endpoint !== 'report') return Promise.resolve({ ok: true, value: {} })
+      calls += 1
+      if (calls === 1) return Promise.resolve({ ok: true, value: { ...report, days: payload.days, count: 30 } })
+      return new Promise((resolve) => {
+        release = () => resolve({ ok: true, value: { ...report, days: payload.days, count: 1 } })
+      })
+    },
+  }
+  const props = { rpc, t: (name) => name }
+  const button = (label) => React.__all(Section, props, (element) => element.type === 'button' && labelOf(element) === label)[0]
+  const active = (label) => button(label).props.style.background !== 'transparent'
+  await React.__pass(Section, props)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(active('30 daysUnit'), true)
+
+  await button('today').props.onClick()
+  await React.__pass(Section, props)
+  assert.equal(active('30 daysUnit'), true, 'the old chip stays highlighted while the old page is still up')
+  assert.equal(active('today'), false, 'the clicked chip waits for its own data')
+
+  release?.()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await React.__pass(Section, props)
+  assert.equal(active('today'), true, 'the selection flips together with the page')
+  assert.equal(active('30 daysUnit'), false)
+})
+
+test('returning from the seven-day trend to today keeps the old trend page, then hard-switches', async () => {
+  const { module, React } = await loadClient()
+  const harness = fakeCtx()
+  module.apply(harness.ctx)
+  const Section = harness.slots.find((item) => item.spec.name === 'settings.section').component
+
+  let holdToday = false
+  let releaseToday = null
+  const rpc = {
+    call: (channel, endpoint, payload) => {
+      if (endpoint !== 'report') return Promise.resolve({ ok: true, value: {} })
+      const days = payload.days
+      const value = { ...report, days, count: days, series: seriesFor(days) }
+      if (holdToday && days === 1) {
+        return new Promise((resolve) => {
+          releaseToday = () => resolve({ ok: true, value })
+        })
+      }
+      return Promise.resolve({ ok: true, value })
+    },
+  }
+  const props = { rpc, t: (name) => name }
+  const clickByLabel = async (label) => {
+    const button = React.__all(Section, props, (element) => element.type === 'button' && labelOf(element) === label)[0]
+    assert.ok(button, `missing button ${label}`)
+    await button.props.onClick()
+    await React.__pass(Section, props)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  await React.__settle(Section, props)
+  await clickByLabel('today')
+  await clickByLabel('trend')
+  assert.equal(
+    React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col').length,
+    7,
+    'the trend view should be on its seven-day window',
+  )
+
+  // Leave the trend view: the summary's own window is today, whose read stalls.
+  holdToday = true
+  await clickByLabel('trend')
+  const waiting = React.__render(await React.__pass(Section, props))
+  assert.doesNotMatch(waiting, /loading/, 'no loading placeholder while the old page waits')
+  assert.doesNotMatch(waiting, /structureRatio/, 'the summary must not flash before today arrives')
+  assert.equal(
+    React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col').length,
+    7,
+    'the old seven-day chart stays visible until the summary arrives',
+  )
+
+  releaseToday?.()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const done = React.__render(await React.__pass(Section, props))
+  assert.match(done, /1 calls/)
+  assert.doesNotMatch(done, /7 calls/)
+  assert.equal(
+    React.__all(Section, props, (element) => element.props?.['data-role'] === 'trend-col').length,
+    0,
+    'the hard switch removes the trend chart',
+  )
 })
 
 test('a slow earlier read cannot land after a newer one', async () => {

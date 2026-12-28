@@ -843,7 +843,11 @@ function mount(ctx, config, mark = () => {}) {
     // rows carry expired history as ledger only. Both exist so the next delta
     // is measured from the right place, and neither is reportable usage.
     const counted = rows.filter((row) => row.src !== 'seeded' && row.src !== 'pruned')
-    const kept = counted.filter((row) => row.day >= cutoffDay(Date.now(), window, timeZone))
+    // Compute the window bound once per report: `cutoffDay` builds an
+    // Intl.DateTimeFormat, so calling it inside the filter rebuilt that
+    // formatter for every ledger row and made a window switch take seconds.
+    const cutoff = cutoffDay(Date.now(), window, timeZone)
+    const kept = counted.filter((row) => row.day >= cutoff)
     const snapshot = rollup(kept)
     return {
       days: window,

@@ -744,7 +744,7 @@ window.__ModuleLoader__.load({
     function SettingsSection(props) {
       const rpc = props.rpc
       const t = props.t
-      const [state, setState] = React.useState({ loading: true, data: null, error: null })
+      const [state, setState] = React.useState({ loading: true, data: null, error: null, shownView: 'summary' })
       // Two windows, two memories: the summary page keeps whatever window you
       // read it on, the trend view keeps its own 7/30. Entering and leaving the
       // trend view therefore never disturbs the window you were looking at.
@@ -760,7 +760,7 @@ window.__ModuleLoader__.load({
       const requested = view === 'trend' ? trendDays : days
 
       const load = React.useCallback(
-        async (window, { silent = false } = {}) => {
+        async (window, { silent = false, forView = 'summary' } = {}) => {
           if (!rpc) {
             setState({ loading: false, data: null, error: t('noRpc') })
             return
@@ -781,7 +781,7 @@ window.__ModuleLoader__.load({
             ) {
               throw new Error(t('badPayload'))
             }
-            setState({ loading: false, data, error: null })
+            setState({ loading: false, data, error: null, shownView: forView })
           } catch (error) {
             if (seq !== ticket.seq) return
             // A background tick must not replace good numbers with an error
@@ -794,30 +794,53 @@ window.__ModuleLoader__.load({
       )
 
       React.useEffect(() => {
-        void load(requested)
-      }, [load, requested])
+        void load(requested, { forView: view })
+      }, [load, requested, view])
+
+      // The report payload serves both views for the same window. When the
+      // view changes without a window change, no request is needed: remember
+      // which page the payload is being shown as so a later mismatch freezes
+      // that page, not the previously requested one.
+      React.useEffect(() => {
+        setState((prev) =>
+          prev.data !== null && prev.data.days === requested && prev.shownView !== view
+            ? { ...prev, shownView: view }
+            : prev,
+        )
+      }, [view, requested])
 
       // The windows are computed from the current date on the host, so a page
       // left open across midnight would keep showing yesterday's "today". Poll
       // quietly: no spinner, and a failed tick leaves the last good numbers up.
       React.useEffect(() => {
-        const id = setInterval(() => void load(requested, { silent: true }), AUTO_REFRESH_MS)
+        const id = setInterval(() => void load(requested, { silent: true, forView: view }), AUTO_REFRESH_MS)
         id?.unref?.()
         return () => clearInterval(id)
-      }, [load, requested])
+      }, [load, requested, view])
 
       const rescan = async () => {
         if (!rpc || busy) return
         setBusy(true)
         try {
           await rpcCall(rpc, 'backfill', undefined)
-          await load(requested)
+          await load(requested, { forView: view })
         } catch (error) {
           setState({ loading: false, data: null, error: error?.message ?? String(error) })
         } finally {
           setBusy(false)
         }
       }
+
+      // Hard switch: the page on screen stays exactly as it was (content,
+      // highlight and controls) until the payload for the asked window lands.
+      // A payload whose `days` differs from `requested` is still the previous
+      // page, so render it as the view it was shown in before, never relabel
+      // it as the pending window.
+      const data = state.data
+      const settled = data !== null && data.days === requested
+      const renderView = data === null || settled ? view : (state.shownView ?? view)
+      const renderDays = data !== null && !settled ? data.days : days
+      const renderTrendDays = data !== null && !settled ? data.days : trendDays
 
       const header = h(
         'div',
@@ -845,7 +868,7 @@ window.__ModuleLoader__.load({
             {
               key: 'trend',
               'data-role': 'trend-toggle',
-              style: css.trendChip(view === 'trend'),
+              style: css.trendChip(renderView === 'trend'),
               title: t('trendHint'),
               onClick: () => setView(view === 'trend' ? 'summary' : 'trend'),
             },
@@ -877,7 +900,7 @@ window.__ModuleLoader__.load({
               'button',
               {
                 key: String(value),
-                style: css.chip(view === 'summary' && days === value),
+                style: css.chip(renderView === 'summary' && renderDays === value),
                 onClick: () => {
                   store(WINDOW_KEY, value)
                   setDays(value)
@@ -921,7 +944,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: { ...css.switcher, marginTop: '8px' } },
-              h('button', { style: css.button, onClick: () => void load(requested) }, t('retry')),
+              h('button', { style: css.button, onClick: () => void load(requested, { forView: view }) }, t('retry')),
               rescanButton,
             ),
           ),
@@ -930,20 +953,7 @@ window.__ModuleLoader__.load({
       if (state.loading && state.data === null) {
         return h('div', { style: css.body }, header, h('div', { style: css.muted }, t('loading')))
       }
-      const data = state.data
       if (!data) return h('div', { style: css.body }, header)
-      // Only the trend view refuses a payload from another window: its column
-      // count *is* the window, so a 30-day read drawn under an active "7 天" chip
-      // looks like a bug. The summary deliberately keeps the last numbers up
-      // while the next window loads — same page, same shape, no flashing.
-      if (view === 'trend' && data.days !== requested) {
-        return h(
-          'div',
-          { style: css.body },
-          header,
-          h('div', { style: css.card }, h('div', { style: css.muted }, t('loading'))),
-        )
-      }
       if (data.count === 0) {
         return h(
           'div',
@@ -1062,7 +1072,7 @@ window.__ModuleLoader__.load({
       // hero ring and the two dimension tables answer "what is it made of"; the
       // columns answer "when did it happen", so this view keeps only the chart,
       // its legend and three one-line facts.
-      if (view === 'trend') {
+      if (renderView === 'trend') {
         const stats = trendStats(data.series)
         const peakTotal = stats.peak?.metrics?.total ?? 0
         return h(
@@ -1100,7 +1110,7 @@ window.__ModuleLoader__.load({
                   {
                     key: String(value),
                     'data-role': 'trend-range-option',
-                    style: css.segment(trendDays === value),
+                    style: css.segment(renderTrendDays === value),
                     onClick: () => {
                       store(TREND_KEY, value)
                       setTrendDays(value)
@@ -1195,6 +1205,110 @@ window.__ModuleLoader__.load({
       return snap
     }
 
+    // Settings-row styling for the plugins page. The host's Plugin Manager
+    // section already owns the page layout; this file only draws the row, so it
+    // borrows the row rhythm of the host's own settings cards (same values as
+    // dsh-rewind-plugin uses for its switch rows) and keeps the switch itself a
+    // local copy of the host primitive. Prefix every class with `dsh-mycost-`
+    // and render the style as a component-local element so it leaves with the
+    // slot entry; no document.head styling and no runtime import of a Harness
+    // Client package.
+    const TOOL_ROW_CSS = `
+.dsh-mycost-settings-section {
+  display: grid;
+  gap: 6px;
+  padding: 12px 0;
+}
+.dsh-mycost-settings-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-mycost-settings-toggle-label {
+  flex: 1;
+  min-width: 0;
+}
+.dsh-mycost-settings-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-mycost-settings-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-state-error-primary);
+}
+.dsh-mycost-switch {
+  box-sizing: border-box;
+  position: relative;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-border-l3);
+  cursor: pointer;
+}
+.dsh-mycost-switch[aria-checked='true'] {
+  background: var(--dsw-alias-brand-primary);
+}
+.dsh-mycost-switch:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.dsh-mycost-switch:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+.dsh-mycost-switch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-label-primary-foreground);
+  transition: transform 120ms ease;
+}
+.dsh-mycost-switch[aria-checked='false'] .dsh-mycost-switch-thumb {
+  background: var(--dsw-alias-switch-thumb);
+}
+.dsh-mycost-switch[aria-checked='true'] .dsh-mycost-switch-thumb {
+  transform: translateX(16px);
+}
+`
+
+    /**
+     * Local copy of the host Switch primitive's markup and behavior: a
+     * controlled button with `role="switch"`, `aria-checked`, a required
+     * accessible name, and an optional description. `onChange` receives the
+     * state the click asks for. Kept local because plugins must not require
+     * Harness Client packages at runtime.
+     */
+    function ToolSwitch({ checked, onChange, label, disabled = false, describedBy }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          role: 'switch',
+          'aria-checked': checked,
+          'aria-label': label,
+          'aria-describedby': describedBy,
+          disabled,
+          className: 'dsh-mycost-switch',
+          onClick: () => onChange(!checked),
+        },
+        h('span', { className: 'dsh-mycost-switch-thumb', 'aria-hidden': 'true' }),
+      )
+    }
+
     /**
      * The plugin page card: one switch for the `usage_report` tool. The switch
      * writes the entry's volatile `usageReportToolEnabled` field directly; the
@@ -1206,69 +1320,56 @@ window.__ModuleLoader__.load({
       const snap = useSnapshot(scope)
       const [saving, setSaving] = React.useState(false)
       const [error, setError] = React.useState('')
+      // The host persists the switch through the generic settings write
+      // (patch file + loader reconcile), so the round trip can take a while.
+      // Show the requested state at once and let the snapshot confirm or
+      // roll it back when the write settles.
+      const [optimistic, setOptimistic] = React.useState(null)
       if (props.view === 'summary') return null
       const enabled = snap.value?.usageReportToolEnabled !== false
+      const checked = optimistic ?? enabled
       const disabled = snap.status !== 'ready' || snap.writable === false || saving
       const toggle = () => {
         if (disabled) return
+        const next = !checked
         setError('')
+        setOptimistic(next)
         setSaving(true)
-        Promise.resolve(scope.mutate([{ op: 'set', path: ['usageReportToolEnabled'], value: !enabled }]))
+        Promise.resolve(scope.mutate([{ op: 'set', path: ['usageReportToolEnabled'], value: next }]))
           .then((ok) => {
             if (ok === false) setError(t('toolSwitchFailed'))
           })
           .catch(() => setError(t('toolSwitchFailed')))
-          .finally(() => setSaving(false))
+          .finally(() => {
+            setOptimistic(null)
+            setSaving(false)
+          })
       }
+      const hintId = 'dsh-mycost-tool-switch-hint'
+      const errorId = 'dsh-mycost-tool-switch-error'
       return h(
-        'section',
-        { style: { ...css.card, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+        'div',
+        { className: 'dsh-mycost-settings-section' },
+        h('style', {
+          key: 'dsh-mycost-settings-style',
+          dangerouslySetInnerHTML: { __html: TOOL_ROW_CSS },
+        }),
         h(
           'div',
-          { style: { minWidth: 0 } },
-          h('div', { style: { fontWeight: 600 } }, t('toolSwitch')),
-          h('p', { style: { ...css.muted, margin: '4px 0 0' } }, t('toolSwitchHint')),
-          error ? h('p', { style: { color: 'var(--dsw-alias-state-error, #d9534f)', margin: '4px 0 0' } }, error) : null,
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'switch',
-            'aria-checked': enabled,
-            'aria-label': t('toolSwitch'),
+          { className: 'dsh-mycost-settings-toggle-row' },
+          h('span', { className: 'dsh-mycost-settings-toggle-label' }, t('toolSwitch')),
+          h(ToolSwitch, {
+            checked,
+            label: t('toolSwitch'),
             disabled,
-            onClick: toggle,
-            style: {
-              flexShrink: 0,
-              cursor: disabled ? 'default' : 'pointer',
-              opacity: disabled ? 0.55 : 1,
-              width: '40px',
-              height: '22px',
-              padding: 0,
-              border: 0,
-              borderRadius: '999px',
-              position: 'relative',
-              background: enabled
-                ? 'var(--dsw-alias-state-focus-border, #4c8bf5)'
-                : 'var(--dsw-alias-border-l2, rgba(128,128,128,.5))',
-              transition: 'background 120ms ease',
-            },
-          },
-          h('span', {
-            'aria-hidden': 'true',
-            style: {
-              position: 'absolute',
-              top: '3px',
-              left: enabled ? '21px' : '3px',
-              width: '16px',
-              height: '16px',
-              borderRadius: '50%',
-              background: '#fff',
-              transition: 'left 120ms ease',
-            },
+            describedBy: error ? `${hintId} ${errorId}` : hintId,
+            onChange: toggle,
           }),
         ),
+        h('p', { id: hintId, className: 'dsh-mycost-settings-hint' }, t('toolSwitchHint')),
+        error
+          ? h('p', { id: errorId, className: 'dsh-mycost-settings-error', role: 'alert' }, error)
+          : null,
       )
     }
 
